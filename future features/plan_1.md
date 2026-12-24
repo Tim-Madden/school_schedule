@@ -42,20 +42,21 @@ must be designed for our data, not assumed to be provided by the GOAL search.
 
 Record each decision and its examples in a small set of synthetic test cases:
 
-1. **Calendar:** whether every section meets every school day at the same period; how the `day` field in
-   `room_unavailability` applies; and whether multi-period or alternating-day courses are needed. The current schema
-   does not provide a course meeting pattern or duration. If needed, add validated input fields rather than guessing.
-2. **Teacher availability:** which block reasons or preference scores mean unavailable, reserved planning, or
-   merely undesirable; whether missing preference rows imply eligibility or no permission.
-3. **Course and section rules:** interpretation of `sections_max = 0`, `same_grade_only`, `is_repeatable`, and
-   cross-semester links, including whether linked sections must share teacher, room, period, or students.
+1. **Calendar:** confirmed: every section meets every school day in the same period, and a room unavailable on any
+   day is unavailable for that period. Multi-period or alternating-day courses are not yet represented.
+2. **Teacher availability:** confirmed: `Required` period blocks are hard. Other preference and planning rules,
+   including whether missing preference rows imply eligibility, remain to be decided.
+3. **Course and section rules:** confirmed: `sections_min <= sections_expected <= sections_max`, and section
+   counts outside those bounds are hard violations. Explicitly linked offerings must have matching teacher and period
+   combinations, but can have different rooms. The meanings of
+   `same_grade_only` and `is_repeatable` in the solver remain to be decided.
 4. **Student requirements:** whether core/elective counts and a full seven-period day are hard requirements, how
    requests are prioritized, and how to interpret multiple distinct requirement rows for one student-semester.
 5. **Optimization policy:** relative importance of unmet requests versus preferences, and the acceptable behavior
    when no complete schedule is found.
 
-Until agreed, treat these as unresolved, not as implementation defaults. The validator currently allows multiple
-distinct `student_semester` rows for a student-semester, so do not silently select one or sum them.
+Treat the remaining decisions as unresolved, not as implementation defaults. The validator currently allows
+multiple distinct `student_semester` rows for a student-semester, so do not silently select one or sum them.
 
 ## Data integration
 

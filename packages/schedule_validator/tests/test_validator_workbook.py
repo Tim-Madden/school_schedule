@@ -40,6 +40,30 @@ def test_valid_workbook_passes(valid_dfs, workbook_builder):
     assert report_to_exception(report) is None
 
 
+@pytest.mark.parametrize(
+    ("minimum", "expected", "maximum", "valid"),
+    [(0, 0, 0, True), (1, 1, 1, True), (0, 1, 0, False), (1, 1, 0, False), (2, 1, 3, False), (0, 3, 2, False)],
+)
+def test_course_section_bounds(valid_dfs, minimum, expected, maximum, valid):
+    valid_dfs["courses"].loc[0, ["sections_min", "sections_expected", "sections_max"]] = [
+        minimum, expected, maximum,
+    ]
+    report = validate_frames(valid_dfs, warnings=False)
+    assert (report.check("table:courses").status == "passed") == valid
+
+
+def test_offerings_reject_expected_above_zero_maximum(valid_dfs):
+    from pandera.errors import SchemaError
+
+    from schedule_validator.frames.course_offerings_frame import CourseOfferingsSchema
+
+    report = validate_frames(valid_dfs, warnings=False)
+    offerings = report.frames["course_offerings"].copy()
+    offerings.loc[0, ["sections_min", "sections_expected", "sections_max"]] = [0, 1, 0]
+    with pytest.raises(SchemaError):
+        CourseOfferingsSchema.validate(offerings)
+
+
 @pytest.mark.parametrize("value", [None, "FALSE", "TRUE", 1])
 def test_repeatability_requires_boolean(valid_dfs, value):
     valid_dfs["courses"]["is_repeatable"] = [value, False]

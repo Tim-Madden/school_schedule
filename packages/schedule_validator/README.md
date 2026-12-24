@@ -103,6 +103,9 @@ Checks run in this order:
 
 `Schedule_Long` is not required. Extra named ranges are ignored.
 
+For every course offering, `sections_min <= sections_expected <= sections_max`. A maximum of zero permits
+zero sections only.
+
 `Student_Semester` is required with columns `student_id`, `semester`, `core_count`, and `elective_count`.
 Counts must be nonnegative integers; students and semesters must exist in their lookup tables. Exact duplicate
 rows are rejected, but rows with different counts for the same student and semester are permitted. The counts

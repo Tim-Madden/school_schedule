@@ -45,15 +45,13 @@ class CoursesSchema(pa.DataFrameModel):
 
     @pa.dataframe_check
     def check_min_le_max(cls, df: pd.DataFrame) -> Series[bool]:
-        """Ensures sections_min <= sections_max unless sections_max is 0 (uncapped/disabled)."""
-        return (df["sections_min"] <= df["sections_max"]) | (df["sections_max"] == 0)
+        """Ensures sections_min <= sections_max."""
+        return df["sections_min"] <= df["sections_max"]
 
     @pa.dataframe_check
     def check_expected_section_count(cls, df: pd.DataFrame) -> Series[bool]:
         """Ensures the expected section count is within the configured range."""
-        return (df["sections_min"] <= df["sections_expected"]) & (
-            (df["sections_expected"] <= df["sections_max"]) | (df["sections_max"] == 0)
-        )
+        return (df["sections_min"] <= df["sections_expected"]) & (df["sections_expected"] <= df["sections_max"])
 
     @pa.dataframe_check
     def check_linked_courses_different_semester(cls, df: pd.DataFrame) -> Series[bool]:

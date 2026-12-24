@@ -41,9 +41,7 @@ class CourseOfferingsSchema(pa.DataFrameModel):
     @pa.dataframe_check
     def check_expected_section_count(cls, df: pd.DataFrame) -> Series[bool]:
         """Ensures the expected section count is within the configured range."""
-        return (df["sections_min"] <= df["sections_expected"]) & (
-            (df["sections_expected"] <= df["sections_max"]) | (df["sections_max"] == 0)
-        )
+        return (df["sections_min"] <= df["sections_expected"]) & (df["sections_expected"] <= df["sections_max"])
 
 
 class CourseOfferingsFrame(pd.DataFrame):

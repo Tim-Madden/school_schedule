@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Excel Workbook Validator</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="app.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+        <rect x="20" y="30" width="70" height="65" rx="8" fill="#0a2540"/>
+        <rect x="35" y="18" width="8" height="20" rx="4" fill="#00b4d8"/>
+        <rect x="67" y="18" width="8" height="20" rx="4" fill="#00b4d8"/>
+        <rect x="26" y="42" width="58" height="47" rx="2" fill="white"/>
+        <g fill="#0a2540">
+          <circle cx="38" cy="56" r="3.5"/><circle cx="55" cy="56" r="3.5"/>
+          <circle cx="72" cy="56" r="3.5"/><circle cx="38" cy="70" r="3.5"/>
+          <circle cx="55" cy="70" r="3.5"/><circle cx="72" cy="70" r="3.5"/>
+        </g>
+        <circle cx="82" cy="78" r="22" fill="#00b4d8"/>
+        <circle cx="82" cy="78" r="16" fill="white"/>
+        <g stroke="#0a2540" stroke-width="3" stroke-linecap="round">
+          <line x1="82" y1="78" x2="82" y2="68"/>
+          <line x1="82" y1="78" x2="90" y2="82"/>
+        </g>
+      </svg>
+      <div>
+        <p class="brand-name">Well Ordered</p>
+        <p class="brand-tagline">K-12 Scheduling</p>
+      </div>
+    </div>
+    <h2>Excel Workbook Validator</h2>
+    <p class="tagline">Check a scheduling Excel workbook (downloaded from Google Sheets) before sending it to the solver.</p>
+  </header>
+
+  <main>
+    <section class="privacy" aria-labelledby="privacy-title">
+      <p id="privacy-title">🔒 <strong>Your workbook remains inside this browser tab only until the tab is closed</strong>.</p>
+      <ul>
+        <li>Nothing is uploaded or stored.</li>
+        <li>Downloaded reports can contain student IDs, so handle them as securely as the original file.</li>
+      </ul>
+    </section>
+
+    <section class="loader">
+      <progress id="loading-progress" class="loading-progress" max="3" value="0"
+                aria-label="Getting things ready" aria-valuetext="Step 1 of 3"></progress>
+      <progress id="checking-progress" class="loading-progress" aria-label="Checking workbook" hidden></progress>
+      <p id="status" class="status" role="status">Getting things ready… Step 1 of 3</p>
+      <button id="reload" type="button" hidden>Reload</button>
+    </section>
+
+    <section class="input" aria-labelledby="input-title">
+      <h2 id="input-title" class="visually-hidden">Choose a workbook</h2>
+      <label for="schema">Excel Template</label>
+      <select id="schema" disabled></select>
+      <p id="schema-warning" class="warning" hidden></p>
+
+      <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-disabled="true"
+           aria-describedby="drop-help">
+        <p><strong>Drop an Excel file (.xlsx) here</strong> or left-click here to choose one,</p>
+        <p id="drop-help" class="hint">In Google Sheets: File → Download → Microsoft Excel (.xlsx). Max 25 MB.</p>
+      </div>
+      <input id="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+             hidden disabled>
+      <div class="actions">
+        <button id="clear" type="button" disabled>Clear</button>
+        <button id="download-csv" type="button" disabled>Download issues (CSV)</button>
+        <button id="download-txt" type="button" disabled>Download report (TXT)</button>
+      </div>
+    </section>
+
+    <section id="results" class="results" aria-live="polite" hidden>
+      <h2>Results <span id="file-name" class="file-name"></span></h2>
+      <div id="banner" class="banner"></div>
+      <div id="checklist"></div>
+    </section>
+  </main>
+
+  <footer>
+    <p>Validator <span id="version">…</span> | Excel Template: <span id="schema-label">…</span></p>
+  </footer>
+</body>
+</html>

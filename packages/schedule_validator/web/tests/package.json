@@ -1,0 +1,13 @@
+{
+  "name": "schedule-validator-smoke",
+  "private": true,
+  "type": "module",
+  "description": "Runs the schedule_validator wheels inside Pyodide (Node) exactly as the static site does.",
+  "scripts": {
+    "test": "node --test loader.test.mjs worker.test.mjs",
+    "smoke": "node smoke.mjs"
+  },
+  "devDependencies": {
+    "pyodide": "314.0.8"
+  }
+}

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schedule-validator"
+dynamic = ["version"]
+description = "Pure-Python validator for school scheduling workbooks (desktop solver + in-browser Pyodide site)."
+readme = "README.md"
+license = { file = "LICENSE.txt" }
+requires-python = ">=3.11"
+dependencies = [
+    "pandas>=2.2,<4",
+    "numpy>=1.26",
+    "pandera>=0.24,<0.40",
+    "openpyxl>=3.1",
+]
+
+[project.scripts]
+schedule-validator = "schedule_validator.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "schedule_validator._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

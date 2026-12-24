@@ -1,0 +1,27 @@
+"""Solution data structures; scheduling rules are not evaluated here."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class StudentRequest:
+    student_id: str
+    semester: str
+    course: str
+
+
+@dataclass(frozen=True)
+class Section:
+    section_id: str
+    offering_id: int
+    semester: str
+    teacher: str | None = None
+    room: str | None = None
+    period: str | None = None
+    student_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Solution:
+    sections: tuple[Section, ...] = ()
+    unmet_requests: tuple[StudentRequest, ...] = ()

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "school-timetabling"
+version = "0.1.0"
+description = "School timetable solver foundation"
+requires-python = ">=3.11"
+dependencies = [
+    "schedule-validator>=0.1.0,<0.2",
+    "numpy>=1.26",
+    "pandas>=2.2,<4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

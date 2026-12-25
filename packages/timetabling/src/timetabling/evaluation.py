@@ -37,53 +37,76 @@ class Evaluation:
         return not self.violations
 
 
+class _EvaluationContext:
+    def __init__(self, school: TimetableInput) -> None:
+        self.school = school
+        self._prepare()
+
+    def _prepare(self) -> None:
+        school = self.school
+        tables = school.tables
+        required = (
+            "course_offerings",
+            "rooms",
+            "room_types",
+            "students",
+            "teachers",
+            "periods",
+            "semesters",
+            "room_unavailability",
+            "teacher_period_block_preferences",
+            "teacher_course_preferences",
+            "teacher_room_preferences",
+            "student_wishes",
+            "wishes",
+        )
+        missing = [name for name in required if name not in tables]
+        if missing:
+            raise ValueError(f"Missing validated tables: {', '.join(missing)}")
+        self.offerings = {_int(row, "offering_id"): row for row in tables["course_offerings"]}
+        self.room_types = {_str(row, "room_type"): _int(row, "seats_max") for row in tables["room_types"]}
+        self.rooms = {_str(row, "room"): _str(row, "room_type") for row in tables["rooms"]}
+        self.students = {_str(row, "student_id") for row in tables["students"]}
+        self.teacher_limits = {_str(row, "teacher"): _int(row, "sections_max") for row in tables["teachers"]}
+        self.periods = {_str(row, "period") for row in tables["periods"]}
+        self.semesters = {_str(row, "semester") for row in tables["semesters"]}
+        self.blocked_rooms = {
+            (_str(row, "semester"), _str(row, "room"), _str(row, "period")) for row in tables["room_unavailability"]
+        }
+        self.blocked_teachers = {
+            (_str(row, "semester"), _str(row, "teacher"), _str(row, "period"))
+            for row in tables["teacher_period_block_preferences"]
+            if _str(row, "preference_description").strip().casefold() == "required"
+        }
+        self.eligible_teachers = {
+            (_str(row, "teacher"), _str(row, "course")) for row in tables["teacher_course_preferences"]
+        }
+        self.eligible_rooms = {
+            (_str(row, "teacher"), _str(row, "course"), _str(row, "room")) for row in tables["teacher_room_preferences"]
+        }
+        self.wish_points = {_int(row, "wish_priority"): _int(row, "weight") for row in tables["wishes"]}
+        self.requests = {
+            (_str(row, "student_id"), _str(row, "semester"), _str(row, "course")): _int(row, "wish_priority")
+            for row in tables["student_wishes"]
+        }
+
+    def evaluate(self, solution: Solution, *, aggregate: bool = True) -> Evaluation:
+        return _evaluate(self, solution, aggregate=aggregate)
+
+
 def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
     """Evaluate confirmed rules; sections meet every day in their assigned period."""
-    tables = school.tables
-    required = (
-        "course_offerings",
-        "rooms",
-        "room_types",
-        "students",
-        "teachers",
-        "periods",
-        "semesters",
-        "room_unavailability",
-        "teacher_period_block_preferences",
-        "teacher_course_preferences",
-        "teacher_room_preferences",
-        "student_wishes",
-        "wishes",
-    )
-    missing = [name for name in required if name not in tables]
-    if missing:
-        raise ValueError(f"Missing validated tables: {', '.join(missing)}")
+    return _EvaluationContext(school).evaluate(solution)
 
-    offerings = {_int(row, "offering_id"): row for row in tables["course_offerings"]}
-    room_types = {_str(row, "room_type"): _int(row, "seats_max") for row in tables["room_types"]}
-    rooms = {_str(row, "room"): _str(row, "room_type") for row in tables["rooms"]}
-    students = {_str(row, "student_id") for row in tables["students"]}
-    teacher_limits = {_str(row, "teacher"): _int(row, "sections_max") for row in tables["teachers"]}
+
+def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: bool) -> Evaluation:
+    offerings, room_types, rooms = context.offerings, context.room_types, context.rooms
+    students, teacher_limits = context.students, context.teacher_limits
     teachers = set(teacher_limits)
-    periods = {_str(row, "period") for row in tables["periods"]}
-    semesters = {_str(row, "semester") for row in tables["semesters"]}
-    blocked_rooms = {
-        (_str(row, "semester"), _str(row, "room"), _str(row, "period")) for row in tables["room_unavailability"]
-    }
-    blocked_teachers = {
-        (_str(row, "semester"), _str(row, "teacher"), _str(row, "period"))
-        for row in tables["teacher_period_block_preferences"]
-        if _str(row, "preference_description").strip().casefold() == "required"
-    }
-    eligible_teachers = {(_str(row, "teacher"), _str(row, "course")) for row in tables["teacher_course_preferences"]}
-    eligible_rooms = {
-        (_str(row, "teacher"), _str(row, "course"), _str(row, "room")) for row in tables["teacher_room_preferences"]
-    }
-    wish_points = {_int(row, "wish_priority"): _int(row, "weight") for row in tables["wishes"]}
-    requests = {
-        (_str(row, "student_id"), _str(row, "semester"), _str(row, "course")): _int(row, "wish_priority")
-        for row in tables["student_wishes"]
-    }
+    periods, semesters = context.periods, context.semesters
+    blocked_rooms, blocked_teachers = context.blocked_rooms, context.blocked_teachers
+    eligible_teachers, eligible_rooms = context.eligible_teachers, context.eligible_rooms
+    wish_points, requests = context.wish_points, context.requests
 
     issues: list[Violation] = []
     counts: Counter[int] = Counter()
@@ -175,6 +198,9 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
                         scored_requests.add(request)
                 if period is not None and valid_period and section.semester in semesters:
                     occupancy[("student", section.semester, period, student)].append(sid)
+
+    if not aggregate:
+        return Evaluation(tuple(issues), sum(wish_points[requests[key]] for key in scored_requests))
 
     for (kind, semester, period, resource), section_ids in occupancy.items():
         if len(section_ids) > 1:

@@ -41,3 +41,22 @@ required teacher blocks, room unavailability, and linked offerings. It totals fu
 differ. Sections meet every school day in their assigned period. The result lists violations and `unchecked_rules`:
 even when `confirmed_checks_passed` is true, the schedule is not yet certified feasible. Core/elective requirements
 and `Any` records are not yet checked.
+
+For trial changes, `TimetableState(school, result.solution)` keeps affected evaluations and student records
+up to date. For example:
+
+```python
+from timetabling import TimetableState
+
+state = TimetableState(school, result.solution)
+section = state.solution.sections[0]
+trial = state.move_section(section.section_id, period="Period 2")  # use a period from the workbook
+print(state.evaluation.violations, state.evaluation.earned_points)
+state.undo(trial)  # or state.accept(trial)
+```
+
+`move_section` changes a period and/or room; `swap_sections` swaps both for two sections in the same semester;
+`change_teacher` changes a teacher; and `reassign_student` moves a student between sections of the same requested
+course and semester. Malformed moves are rejected, but valid trial moves can create hard violations: inspect
+`state.evaluation` before accepting them. Undo nested moves in reverse order; accepting requires only one
+outstanding move. Violation order can differ from `evaluate`, and its list of unchecked rules still applies.

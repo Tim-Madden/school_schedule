@@ -60,3 +60,32 @@ state.undo(trial)  # or state.accept(trial)
 course and semester. Malformed moves are rejected, but valid trial moves can create hard violations: inspect
 `state.evaluation` before accepting them. Undo nested moves in reverse order; accepting requires only one
 outstanding move. Violation order can differ from `evaluate`, and its list of unchecked rules still applies.
+
+Try a seeded search from a constructed solution:
+
+```python
+from timetabling import SearchConfig, search
+
+improved = search(school, result.solution, SearchConfig(
+    algorithm="annealing", seed=7, max_iterations=1000, teacher_weight=1.0,
+))
+print("Hard violations:", len(improved.evaluation.violations))
+print("Student points:", improved.evaluation.earned_points)
+print("Teacher points:", improved.teacher_points)
+print("Unfilled periods:", len(improved.solution.unfilled_periods))
+```
+
+Algorithms are `descent`, `annealing`, `ils`, and `annealing_ils`. The best solution is ranked by fewer confirmed
+hard violations, then by `student points + teacher_weight * teacher points`. Teacher points sum the listed
+course and room preference scores for each fully placed section; an unlisted pairing contributes no preference
+points and is reported as a hard violation. Required constraints earn no bonus. Soft teacher period-block
+preferences are not yet scored; required blocks remain hard. Teacher and student scales are not normalized:
+`teacher_weight=0` ignores teacher preferences, while larger values permit larger student/teacher tradeoffs.
+A higher point total can leave more periods unfilled, so inspect both measures.
+
+The initial solution is retained unless search improves that ranking. Annealing does not accept additional hard
+violations; ILS perturbations may temporarily introduce them, but the returned best solution does not sacrifice
+hard violations for soft points. The iteration and wall-clock limits bound search; a time limit can be exceeded by
+initialization or an individual move. A fixed seed and iteration budget are reproducible when the time limit does
+not intervene. `no_sampled_move` means sampling found no move, not that no move exists. These heuristics do not
+prove optimality or feasibility, and all evaluator `unchecked_rules` still apply.

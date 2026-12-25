@@ -61,8 +61,10 @@ Record each decision and its examples in a small set of synthetic test cases:
    points come from the wish weight, and each unfilled period is `Any` for counselor review. Every student has a
    schedule in every semester. How to enforce core/elective counts and interpret multiple distinct requirement rows
    for one student-semester remains undecided.
-5. **Optimization policy:** relative importance of unmet requests versus preferences, and the acceptable behavior
-   when no complete schedule is found.
+5. **Optimization policy:** confirmed initial experiment: rank fewer checked hard violations first, then maximize
+   student wish points plus a configurable multiplier times teacher course and room preference points. Required
+   constraints earn no soft bonus. The multiplier's default is provisional and its unnormalized scale must be
+   evaluated. Soft period-block scoring and final behavior when no complete schedule is found remain undecided.
 
 Treat the remaining decisions as unresolved, not as implementation defaults. The validator currently allows
 multiple distinct `student_semester` rows for a student-semester, so do not silently select one or sum them.

@@ -5,10 +5,13 @@ from timetabling.evaluation import Evaluation, Violation, evaluate
 from timetabling.input import TimetableInput, from_report, load_workbook
 from timetabling.models import Section, Solution, StudentRequest, UnfilledPeriod
 from timetabling.moves import TimetableState
+from timetabling.search import SearchConfig, SearchResult, search
 
 __all__ = [
     "ConstructionResult",
     "Evaluation",
+    "SearchConfig",
+    "SearchResult",
     "Section",
     "Solution",
     "StudentRequest",
@@ -20,4 +23,5 @@ __all__ = [
     "evaluate",
     "from_report",
     "load_workbook",
+    "search",
 ]

@@ -212,6 +212,8 @@ class TimetableState:
                 self._sections[sid].period
                 for sid in self._enrollments.get(key, ())
                 if self._sections[sid].period in self._context.periods
+                and self._sections[sid].teacher in self._context.teacher_limits
+                and self._sections[sid].room in self._context.rooms
             }
             unfilled = tuple(
                 UnfilledPeriod(student, semester, period) for period in self._periods if period not in occupied
@@ -256,6 +258,19 @@ class TimetableState:
             tuple(self._sections.values()),
             self._records(self._unmet),
             self._records(self._unfilled),
+        )
+
+    @property
+    def sections(self) -> tuple[Section, ...]:
+        return tuple(self._sections.values())
+
+    def section(self, section_id: str) -> Section:
+        return self._sections[section_id]
+
+    def student_sections(self, student: str, semester: str) -> tuple[Section, ...]:
+        return tuple(
+            self._sections[sid]
+            for sid in sorted(self._enrollments.get((student, semester), ()), key=self._order.__getitem__)
         )
 
     @property
@@ -349,6 +364,63 @@ class TimetableState:
         token = self._apply(
             (
                 replace(source, student_ids=tuple(s for s in source.student_ids if s != student)),
+                replace(target, student_ids=(*target.student_ids, student)),
+            ),
+            save=True,
+        )
+        assert token is not None
+        return token
+
+    def _validate_student_target(self, student: str, target: Section, excluding: str | None = None) -> None:
+        offering = self._context.offerings.get(target.offering_id)
+        if (
+            student not in self._context.students
+            or offering is None
+            or require_text(offering, "semester") != target.semester
+            or (student, target.semester, require_text(offering, "course")) not in self._context.requests
+        ):
+            raise ValueError("Student must have requested the target course in this semester")
+        if (
+            target.period not in self._context.periods
+            or target.teacher not in self._context.teacher_limits
+            or target.room not in self._context.rooms
+        ):
+            raise ValueError("Target section must be placed")
+        course = require_text(offering, "course")
+        for section in self.student_sections(student, target.semester):
+            assigned_offering = self._context.offerings.get(section.offering_id)
+            if (
+                section.section_id != excluding
+                and assigned_offering is not None
+                and require_text(assigned_offering, "course") == course
+            ):
+                raise ValueError("Student is already enrolled in this course")
+
+    def assign_student(self, student: str, section_id: str) -> _Undo:
+        target = self._sections[section_id]
+        self._validate_student_target(student, target)
+        token = self._apply((replace(target, student_ids=(*target.student_ids, student)),), save=True)
+        assert token is not None
+        return token
+
+    def remove_student(self, student: str, section_id: str) -> _Undo:
+        source = self._sections[section_id]
+        if source.student_ids.count(student) != 1:
+            raise ValueError("Student must occur exactly once in the section")
+        token = self._apply(
+            (replace(source, student_ids=tuple(item for item in source.student_ids if item != student)),), save=True
+        )
+        assert token is not None
+        return token
+
+    def change_student_course(self, student: str, source_id: str, target_id: str) -> _Undo:
+        source, target = self._sections[source_id], self._sections[target_id]
+        if source_id == target_id or source.semester != target.semester or source.student_ids.count(student) != 1:
+            raise ValueError("Course change requires distinct sections in the same semester and an enrolled student")
+        self._validate_student_target(student, target, excluding=source_id)
+        token = self._apply(
+            (
+                replace(source, student_ids=tuple(item for item in source.student_ids if item != student)),
                 replace(target, student_ids=(*target.student_ids, student)),
             ),
             save=True,

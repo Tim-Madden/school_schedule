@@ -6,7 +6,14 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Generic, TypeVar
 
-from timetabling.evaluation import Evaluation, Violation, _block_conflict, _EvaluationContext, evaluate
+from timetabling.evaluation import (
+    Evaluation,
+    Violation,
+    _block_conflict,
+    _EvaluationContext,
+    _linked_student_violations,
+    evaluate,
+)
 from timetabling.input import TimetableInput, linked_offering_pairs, require_text
 from timetabling.models import Section, Solution, StudentRequest, UnfilledPeriod
 
@@ -62,6 +69,7 @@ class TimetableState:
         self._conflicts: dict[OccupancyKey, Violation] = {}
         self._workloads: dict[tuple[str, str], Violation] = {}
         self._linked: dict[tuple[int, int], Violation] = {}
+        self._linked_students: dict[tuple[int, int], tuple[Violation, ...]] = {}
         self._pairs = linked_offering_pairs(self._context.offerings)
         self._pairs_by_offering: dict[int, set[tuple[int, int]]] = defaultdict(set)
         for pair in self._pairs:
@@ -216,6 +224,7 @@ class TimetableState:
                     f"Linked offerings {pair[0]} and {pair[1]} must have matching teachers and periods.",
                     tuple(s.section_id for s in (*left, *right)),
                 )
+            self._linked_students[pair] = _linked_student_violations(left, right)
 
     def _update_records(self, students: set[StudentKey]) -> None:
         for key in sorted(students):
@@ -303,6 +312,7 @@ class TimetableState:
             + tuple(self._workloads.values())
             + self._static
             + tuple(self._linked.values())
+            + tuple(issue for issues in self._linked_students.values() for issue in issues)
         )
         return Evaluation(violations, self._points, self._unchecked)
 

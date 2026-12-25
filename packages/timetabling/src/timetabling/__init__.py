@@ -7,6 +7,7 @@ from timetabling.models import Section, Solution, StudentRequest, TeacherBlock, 
 from timetabling.moves import TimetableState
 from timetabling.satisfaction import ChoiceGroup, Satisfaction, SatisfactionReport, report_satisfaction
 from timetabling.search import SearchConfig, SearchResult, search
+from timetabling.solve import SolveConfig, SolveResult, solve
 
 __all__ = [
     "ChoiceGroup",
@@ -18,6 +19,8 @@ __all__ = [
     "SearchResult",
     "Section",
     "Solution",
+    "SolveConfig",
+    "SolveResult",
     "StudentRequest",
     "TeacherBlock",
     "TimetableInput",
@@ -30,4 +33,5 @@ __all__ = [
     "load_workbook",
     "report_satisfaction",
     "search",
+    "solve",
 ]

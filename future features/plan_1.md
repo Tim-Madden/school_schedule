@@ -60,8 +60,9 @@ Record each decision and its examples in a small set of synthetic test cases:
    `same_grade_only` and `is_repeatable` in the solver remain to be decided.
 4. **Student requirements:** confirmed: students may take courses they requested; lower wish priority comes first,
    points come from the wish weight, and each unfilled period is `Any` for counselor review. Every student has a
-   schedule in every semester and exactly one requirement row per student-semester. How to enforce core/elective
-   counts remains undecided.
+   schedule in every semester and exactly one requirement row per student-semester. Linked sections must enroll
+   the same students across semesters, and students must request every linked semester. Core requests are highly
+   prioritized, and core/elective counts are treated as minimums; incomplete solutions remain available.
 5. **Optimization policy:** confirmed initial experiment: rank fewer checked hard violations first, then maximize
    student wish points plus a configurable multiplier times teacher course and room preference points. Required
    constraints earn no soft bonus. The multiplier's default is provisional and its unnormalized scale must be

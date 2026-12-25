@@ -1,4 +1,8 @@
+import argparse
+import json
 import sys
+from dataclasses import asdict
+from pathlib import Path
 
 from schedule_validator import validate_workbook
 
@@ -11,6 +15,14 @@ def test_input_model():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Validate or solve the demo school workbook.")
+    parser.add_argument("--solve", action="store_true", help="Run the two-phase scheduler.")
+    parser.add_argument("--master-seconds", type=float, default=60.0, help="Master-schedule time budget.")
+    parser.add_argument("--student-seconds", type=float, default=30.0, help="Student-assignment time budget.")
+    parser.add_argument("--seed", type=int, default=0, help="Solver random seed.")
+    parser.add_argument("--workers", type=int, default=8, help="Number of CP-SAT workers.")
+    parser.add_argument("--output", type=Path, help="Write the complete solution to a new JSON file.")
+    args = parser.parse_args()
     config.setup_logging(config.PROGRESS)  # logging.DEBUG
     report = test_input_model()
     if hasattr(sys.stdout, "reconfigure"):
@@ -19,6 +31,54 @@ if __name__ == "__main__":
         if hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(errors="replace")
         print(report.to_text(), end="", file=sys.stderr)
+
+    if args.solve:
+        if not report.ok:
+            raise SystemExit(1)
+        from timetabling import SolveConfig, from_report, report_satisfaction, solve
+
+        try:
+            solve_config = SolveConfig(args.master_seconds, args.student_seconds, args.seed, args.workers)
+        except ValueError as exc:
+            parser.error(str(exc))
+        school = from_report(report)
+        try:
+            result = solve(school, solve_config)
+        except ModuleNotFoundError as exc:
+            if exc.name != "ortools":
+                raise
+            print(r"OR-Tools is missing; run: python -m pip install -e packages\timetabling", file=sys.stderr)
+            raise SystemExit(1) from exc
+        if args.output is not None:
+            output = {
+                **asdict(result),
+                "checked_requirements_met": result.checked_requirements_met,
+                "config": asdict(solve_config),
+            }
+            try:
+                with args.output.open("x", encoding="utf-8") as file:
+                    json.dump(output, file, indent=2)
+                    file.write("\n")
+            except OSError as exc:
+                print(f"Could not write solution: {exc}", file=sys.stderr)
+                raise SystemExit(1) from exc
+            print(f"Solution saved to {args.output}")
+        print(f"Status: {'checked requirements met' if result.checked_requirements_met else 'incomplete'}")
+        print(f"Master phase: {result.master_status}; student phase: {result.student_status}")
+        if result.used_baseline:
+            print("Returned the better baseline schedule.")
+        elif result.used_greedy_students:
+            print("Returned the greedy student assignment.")
+        print(
+            "Unplaced sections: "
+            f"{sum(section.teacher is None or section.room is None or section.period is None for section in result.solution.sections)}"
+        )
+        print(f"Missing core requests: {result.missing_core_requests}")
+        print(f"Core requirement shortfall: {result.core_shortfall}")
+        print(f"Elective requirement shortfall: {result.elective_shortfall}")
+        print(f"Unfilled Any periods: {len(result.solution.unfilled_periods)}")
+        print(report_satisfaction(school, result.solution).to_text())
+        raise SystemExit(0 if result.checked_requirements_met else 2)
 
     for name, df in report.frames.items():
         print(f"\n{name}")

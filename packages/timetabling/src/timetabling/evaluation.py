@@ -116,6 +116,28 @@ def _block_conflict(
     return ()
 
 
+def _linked_student_violations(left: list[Section], right: list[Section]) -> tuple[Violation, ...]:
+    grouped: dict[tuple[str | None, str | None], tuple[list[Section], list[Section]]] = {}
+    for side, sections in enumerate((left, right)):
+        for section in sections:
+            grouped.setdefault((section.teacher, section.period), ([], []))[side].append(section)
+    violations = []
+    for (teacher, period), (first, second) in grouped.items():
+        if teacher is not None and period is not None and len(first) == len(second) == 1:
+            if set(first[0].student_ids) == set(second[0].student_ids):
+                continue
+        elif not any(section.student_ids for section in (*first, *second)):
+            continue
+        violations.append(
+            Violation(
+                "linked_student_enrollment",
+                "Linked sections must enroll the same students across semesters.",
+                tuple(section.section_id for section in (*first, *second)),
+            )
+        )
+    return tuple(violations)
+
+
 def _planning_violations(context: _EvaluationContext, blocks: tuple[TeacherBlock, ...]) -> tuple[Violation, ...]:
     issues: list[Violation] = []
     counts: Counter[tuple[str, str]] = Counter()
@@ -333,6 +355,7 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
                     tuple(s.section_id for s in (*left, *right)),
                 )
             )
+        issues.extend(_linked_student_violations(left, right))
     unchecked = UNCHECKED_RULES
     if solution.teacher_blocks is not None:
         unchecked = (*UNCHECKED_RULES[:-1], "Teacher non-required period preferences")

@@ -8,10 +8,50 @@ conda activate goal_solve_env
 conda install pandas openpyxl -y
 conda install -c conda-forge pandera -y
 pip install -e packages/schedule_validator --no-deps
-pip install -e packages/timetabling --no-deps
+pip install -e packages/timetabling
 ```
 
 Run `python driver.py` to read and validate the demo workbook.
+
+Run a two-phase solve with:
+
+```powershell
+python driver.py --solve --master-seconds 60 --student-seconds 30 --seed 0 --workers 8 --output data\solution.json
+```
+
+The master phase uses OR-Tools CP-SAT to place sections, linked offerings, and explicit teacher planning blocks.
+It first minimizes unplaced sections and linked-offering mismatches, then uses remaining master time to reduce
+potential core-course clashes. It assigns optional Admin blocks wherever free. The student phase assigns
+requested courses subject to period and room-capacity limits, prioritizing the number of priority-0 core requests
+fulfilled, then minimum core/elective counts, then wish points. Core requests are highly prioritized rather than
+making it impossible to return an incomplete schedule. Required counts are treated as minimums; additional
+requested electives can be assigned. Empty periods remain `Any` for counselor review.
+
+The command reports checked violations, missing core requests, requirement shortfalls, unfilled periods, phase
+statuses, satisfaction, and unchecked rules. Exit code 0 means the currently checked constraints and student
+requirements are met; 2 means the returned best-effort schedule is incomplete; 1 indicates an input or dependency
+error. This is not a certificate of full feasibility: grade restrictions, repeatability, and other listed
+`unchecked_rules` are not yet enforced. A timeout or incomplete result does not prove infeasibility.
+`--output` is optional and writes a new JSON file, including the complete section assignments, student IDs,
+unmet requests, teacher blocks, metrics, and solver settings. It will not overwrite an existing file. Treat this
+file as sensitive student data and store it securely; do not commit it. The example uses the Git-ignored data folder.
+
+Time budgets limit solver search and master model construction, not workbook validation or all preprocessing.
+Increase them when needed; no minimum runtime or solution quality is guaranteed. Phase statuses describe the
+constraint solver's result. If it finds no student assignment within its budget, a deterministic greedy
+assignment is returned instead; the better baseline is retained if the new result is worse. Core-clash estimates
+group students with identical core requests, while student assignments use sparse eligible student-section pairs.
+Linked sections share an enrollment decision: a student must request every linked semester and is assigned to
+matching sections together, or to none of them.
+With multiple workers, a fixed seed does not guarantee identical results. The Python API provides the same result:
+
+```python
+from timetabling import SolveConfig, load_workbook, solve
+
+school = load_workbook(r"data\raw\demo_one_year\Demo One Year.xlsx")
+result = solve(school, SolveConfig(master_seconds=60, student_seconds=30, seed=0))
+print(result.checked_requirements_met, result.missing_core_requests, result.elective_shortfall)
+```
 
 The separate `school-timetabling` package provides an input adapter, a baseline constructor, and an evaluator.
 For example:

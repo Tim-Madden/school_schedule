@@ -9,6 +9,7 @@ from math import isfinite
 
 from timetabling.evaluation import Evaluation, evaluate
 from timetabling.input import TimetableInput, linked_offering_pairs, require_integer, require_text
+from timetabling.linked_students import linked_section_components
 from timetabling.models import Section, Solution, StudentRequest, TeacherBlock, UnfilledPeriod
 
 
@@ -272,8 +273,6 @@ def construct(school: TimetableInput) -> ConstructionResult:
         if section.teacher is not None and section.room is not None and section.period is not None:
             sections_by_course[(section.semester, require_text(offerings[section.offering_id], "course"))].append(index)
     enrollments: list[list[str]] = [[] for _ in sections]
-    unmet: list[StudentRequest] = []
-    unfilled: list[UnfilledPeriod] = []
     for student in students:
         for semester in semesters:
             assigned_periods: set[str] = set()
@@ -290,7 +289,6 @@ def construct(school: TimetableInput) -> ConstructionResult:
                     ):
                         eligible.append(index)
                 if not eligible:
-                    unmet.append(StudentRequest(student, semester, course))
                     continue
                 index = min(eligible, key=lambda i: (len(enrollments[i]), sections[i].section_id))
                 enrollments[index].append(student)
@@ -298,12 +296,40 @@ def construct(school: TimetableInput) -> ConstructionResult:
                 if period is None:
                     raise ValueError(f"Cannot assign a student to unplaced section {sections[index].section_id!r}")
                 assigned_periods.add(period)
-            unfilled.extend(
-                UnfilledPeriod(student, semester, period) for period in periods if period not in assigned_periods
-            )
-
+    section_indices = {section.section_id: index for index, section in enumerate(sections)}
+    components = linked_section_components(offerings, sections)
+    handled: set[tuple[str, ...]] = set()
+    for section_id, component in components.items():
+        if not component:
+            enrollments[section_indices[section_id]].clear()
+        elif component not in handled:
+            common = set.intersection(*(set(enrollments[section_indices[sid]]) for sid in component))
+            for sid in component:
+                index = section_indices[sid]
+                enrollments[index] = [student for student in enrollments[index] if student in common]
+            handled.add(component)
+    final_sections = tuple(replace(section, student_ids=tuple(enrollments[i])) for i, section in enumerate(sections))
+    fulfilled = {
+        (student, section.semester, require_text(offerings[section.offering_id], "course"))
+        for section in final_sections for student in section.student_ids
+    }
+    occupied = {
+        (student, section.semester, section.period)
+        for section in final_sections for student in section.student_ids
+    }
+    unmet = [
+        StudentRequest(student, semester, course)
+        for student in students for semester in semesters
+        for _, course in sorted(requests.get((student, semester), ()))
+        if (student, semester, course) not in fulfilled
+    ]
+    unfilled = [
+        UnfilledPeriod(student, semester, period)
+        for student in students for semester in semesters for period in periods
+        if (student, semester, period) not in occupied
+    ]
     solution = Solution(
-        sections=tuple(replace(section, student_ids=tuple(enrollments[i])) for i, section in enumerate(sections)),
+        sections=final_sections,
         unmet_requests=tuple(unmet),
         unfilled_periods=tuple(unfilled),
         teacher_blocks=tuple(teacher_blocks),

@@ -39,7 +39,18 @@ def small_school():
             "periods": tuple({"period": f"P{i}", "sort_order": i} for i in range(1, 8)),
             "semesters": ({"semester": "Fall"}, {"semester": "Spring"}),
             "room_unavailability": (),
-            "teacher_period_block_preferences": (),
+            "teacher_period_block_preferences": tuple(
+                {
+                    "teacher": teacher,
+                    "semester": semester,
+                    "period": "P7",
+                    "block_reason": "Planning",
+                    "preference_description": "Ideal",
+                    "teacher_period_block_score": 2,
+                }
+                for teacher in ("T1", "T2")
+                for semester in ("Fall", "Spring")
+            ),
             "teacher_course_preferences": (
                 {"teacher": "T1", "course": "A", "teacher_course_score": -1},
                 {"teacher": "T2", "course": "B", "teacher_course_score": 0},

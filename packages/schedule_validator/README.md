@@ -76,7 +76,9 @@ Checks run in this order:
 2. **Links between tabs.** Foreign-key rules include
    `teacher_period_block_preferences.block_reason → block_reasons`. Teacher–room checks require coverage and a
    matching room type for each preference. If a course has different room types across semesters, a room must match
-   at least one of its offerings. A check is skipped when its required tables failed.
+   at least one of its offerings. Every student must have exactly one requirement row per semester, and its
+   elective count cannot exceed the number of non-core ranks in `Wishes`. These checks also run with
+   `warnings=False`. A check is skipped when its required tables failed.
 3. **Solver readiness and warnings** (`warnings=True` only, and only when there are no errors):
    - courses with positive minimum sections have a possible teacher and room;
    - capacity feasibility (teachers, rooms, room types, seats, periods);
@@ -85,8 +87,7 @@ Checks run in this order:
    A missing possible teacher or room for a course with positive minimum sections is an error; capacity and
    student-request checks produce warnings. For each `Student_Semester` row, student wishes are counted against
    `core_count` and `elective_count`: priority 0 is core, other priorities are elective, regardless of subject.
-   Semesters with no wishes count as zero. Each row is checked independently when a student-semester has
-   different requirement rows; student-semesters without a requirement row cannot be checked.
+   Semesters with no wishes count as zero.
    A teacher is eligible for a course when a teacher-course preference row exists, regardless of score. A room is
    eligible for that teacher and course when a teacher-room preference row exists, regardless of score. Home subject
    is not used to determine eligibility or teacher capacity, although it remains a required input field for active
@@ -94,8 +95,7 @@ Checks run in this order:
    The seat-availability check sums each request's `wish_probability` by course and semester: for example, a 5%
    wish contributes 0.05 estimated seats. It compares that total with the maximum sections times room capacity.
    The 1c-inspired readiness checks use each semester offering's `sections_expected`. They assume each teacher
-   has a planning period, which a required block can satisfy. Unlike these checks, the baseline constructor does
-   not yet enforce a separate planning period. Eligibility also follows the record-based rules above rather than
+   has a planning period, which a required block can satisfy. Eligibility also follows the record-based rules above rather than
    necessarily matching older 1c solver versions.
    They check room-type availability, shared eligible-teacher capacity, and shared room-period capacity using
    qualified teachers' listed room preferences and availability. They also flag offerings with no eligible
@@ -113,8 +113,9 @@ zero sections only.
 
 `Student_Semester` is required with columns `student_id`, `semester`, `core_count`, and `elective_count`.
 Counts must be nonnegative integers; students and semesters must exist in their lookup tables. Exact duplicate
-rows are rejected, but rows with different counts for the same student and semester are permitted. The counts
-are used for input warnings, but are not yet used by scheduling. Database persistence requires migration
+and differing duplicate rows are rejected: every student-semester must have exactly one row. Each nonzero wish
+priority can appear at most once per student-semester; priority 0 may be repeated for core requests. The counts
+are used for warnings and satisfaction reporting, but are not yet enforced by scheduling. Database persistence requires migration
 `031_student_semester_requirements.sql`; older caches and snapshots load with an empty requirements frame and a
 warning rather than invented counts.
 

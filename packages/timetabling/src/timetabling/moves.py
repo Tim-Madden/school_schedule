@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Generic, TypeVar
 
-from timetabling.evaluation import Evaluation, Violation, _EvaluationContext, evaluate
+from timetabling.evaluation import Evaluation, Violation, _block_conflict, _EvaluationContext, evaluate
 from timetabling.input import TimetableInput, linked_offering_pairs, require_text
 from timetabling.models import Section, Solution, StudentRequest, UnfilledPeriod
 
@@ -35,6 +35,12 @@ class TimetableState:
     def __init__(self, school: TimetableInput, solution: Solution) -> None:
         self._context = _EvaluationContext(school)
         self._sections = {section.section_id: section for section in solution.sections}
+        self._teacher_blocks = solution.teacher_blocks
+        self._block_keys = {
+            (block.semester, block.teacher, block.period)
+            for block in solution.teacher_blocks or ()
+            if block.period is not None
+        }
         if len(self._sections) != len(solution.sections):
             raise ValueError("Section IDs must be unique for reversible moves")
         self._order = {section.section_id: i for i, section in enumerate(solution.sections)}
@@ -61,12 +67,27 @@ class TimetableState:
         for pair in self._pairs:
             for offering in pair:
                 self._pairs_by_offering[offering].add(pair)
-        self._static = tuple(issue for issue in evaluate(school, solution).violations if issue.code == "section_count")
+        initial_evaluation = evaluate(school, solution)
+        static_codes = {
+            "section_count",
+            "unknown_teacher_block",
+            "unplaced_teacher_block",
+            "teacher_block_overlap",
+            "planning_count",
+            "missing_required_block",
+        }
+        self._static = tuple(issue for issue in initial_evaluation.violations if issue.code in static_codes)
+        self._unchecked = initial_evaluation.unchecked_rules
         self._history: list[_Undo] = []
         for section in solution.sections:
             self._index(section, True)
-            self._local[section.section_id] = self._context.evaluate(Solution((section,)), aggregate=False).violations
+            self._local[section.section_id] = self._section_violations(section)
         self._refresh(set(self._occupancy), set(self._loads), set(self._pairs))
+
+    def _section_violations(self, section: Section) -> tuple[Violation, ...]:
+        return self._context.evaluate(Solution((section,)), aggregate=False).violations + _block_conflict(
+            section, self._block_keys, self._context.blocked_teachers
+        )
 
     @staticmethod
     def _group_records(records: tuple[Record, ...]) -> dict[StudentKey, _RecordGroup[Record]]:
@@ -245,7 +266,7 @@ class TimetableState:
         for section in replacements:
             self._sections[section.section_id] = section
             self._index(section, True)
-            self._local[section.section_id] = self._context.evaluate(Solution((section,)), aggregate=False).violations
+            self._local[section.section_id] = self._section_violations(section)
         self._refresh(occupancy, loads, pairs)
         self._update_records(students)
         if token is not None:
@@ -258,6 +279,7 @@ class TimetableState:
             tuple(self._sections.values()),
             self._records(self._unmet),
             self._records(self._unfilled),
+            self._teacher_blocks,
         )
 
     @property
@@ -282,7 +304,7 @@ class TimetableState:
             + self._static
             + tuple(self._linked.values())
         )
-        return Evaluation(violations, self._points)
+        return Evaluation(violations, self._points, self._unchecked)
 
     def move_section(self, section_id: str, *, period: str | None = None, room: str | None = None) -> _Undo:
         section = self._sections[section_id]

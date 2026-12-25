@@ -15,7 +15,7 @@ class StudentSemesterSchema(pa.DataFrameModel):
         name = "student_semester"
         strict = True
         coerce = True
-        unique = ["student_id", "semester", "core_count", "elective_count"]
+        unique = ["student_id", "semester"]
 
 
 class StudentSemesterFrame(pd.DataFrame):

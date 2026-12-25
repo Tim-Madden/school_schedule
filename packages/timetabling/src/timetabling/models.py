@@ -31,7 +31,16 @@ class UnfilledPeriod:
 
 
 @dataclass(frozen=True)
+class TeacherBlock:
+    teacher: str
+    semester: str
+    period: str | None
+    block_reason: str
+
+
+@dataclass(frozen=True)
 class Solution:
     sections: tuple[Section, ...] = ()
     unmet_requests: tuple[StudentRequest, ...] = ()
     unfilled_periods: tuple[UnfilledPeriod, ...] = ()
+    teacher_blocks: tuple[TeacherBlock, ...] | None = None

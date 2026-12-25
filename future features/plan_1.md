@@ -52,22 +52,22 @@ Record each decision and its examples in a small set of synthetic test cases:
    day is unavailable for that period. Multi-period or alternating-day courses are not yet represented.
 2. **Teacher availability:** confirmed: `Required` period blocks are hard; a teacher-course row grants eligibility
    regardless of score, and only listed teacher-course-room combinations are allowed. `sections_max` applies per
-   semester. Other preference and planning rules remain to be decided.
+   semester. Each teacher has exactly one Planning block per semester, which a required Planning block can satisfy;
+   assign optional Admin preferences when their periods are free.
 3. **Course and section rules:** confirmed: `sections_min <= sections_expected <= sections_max`, and section
    counts outside those bounds are hard violations. Explicitly linked offerings must have matching teacher and period
    combinations, but can have different rooms. The meanings of
    `same_grade_only` and `is_repeatable` in the solver remain to be decided.
 4. **Student requirements:** confirmed: students may take courses they requested; lower wish priority comes first,
    points come from the wish weight, and each unfilled period is `Any` for counselor review. Every student has a
-   schedule in every semester. How to enforce core/elective counts and interpret multiple distinct requirement rows
-   for one student-semester remains undecided.
+   schedule in every semester and exactly one requirement row per student-semester. How to enforce core/elective
+   counts remains undecided.
 5. **Optimization policy:** confirmed initial experiment: rank fewer checked hard violations first, then maximize
    student wish points plus a configurable multiplier times teacher course and room preference points. Required
    constraints earn no soft bonus. The multiplier's default is provisional and its unnormalized scale must be
    evaluated. Soft period-block scoring and final behavior when no complete schedule is found remain undecided.
 
-Treat the remaining decisions as unresolved, not as implementation defaults. The validator currently allows
-multiple distinct `student_semester` rows for a student-semester, so do not silently select one or sum them.
+Treat the remaining decisions as unresolved, not as implementation defaults.
 
 ## Data integration
 

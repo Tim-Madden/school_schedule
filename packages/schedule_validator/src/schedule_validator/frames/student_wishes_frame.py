@@ -21,6 +21,11 @@ class StudentWishesSchema(pa.DataFrameModel):
         coerce = True
         unique = ["student_id", "semester", "course"]
 
+    @pa.dataframe_check
+    def elective_ranks_unique(cls, df: pd.DataFrame) -> Series[bool]:
+        duplicates = df.duplicated(["student_id", "semester", "wish_priority"], keep=False)
+        return df["wish_priority"].eq(0) | ~duplicates
+
 
 class StudentWishesFrame(pd.DataFrame):
     """Type-safe DataFrame wrapper with built-in Pandera validation and field constants.

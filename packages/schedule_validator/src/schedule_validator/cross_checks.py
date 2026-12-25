@@ -12,6 +12,45 @@ from schedule_validator.schemas.spec import FkRule
 
 COVERAGE_CHECK_ID = "coverage:teacher_room_preferences"
 ROOM_TYPE_CHECK_ID = "compatibility:teacher_room_preferences"
+STUDENT_SEMESTER_CHECK_ID = "coverage:student_semester"
+ELECTIVE_COUNT_CHECK_ID = "consistency:elective_count"
+
+
+def check_student_semesters(
+    students: pd.DataFrame, semesters: pd.DataFrame, requirements: pd.DataFrame, *, sheet: str | None
+) -> tuple[list[Issue], str | None]:
+    existing = set(zip(requirements["student_id"], requirements["semester"], strict=True))
+    missing = [
+        (student, semester)
+        for student in students["student_id"]
+        for semester in semesters["semester"]
+        if (student, semester) not in existing
+    ]
+    issues = [
+        Issue(
+            "error", STUDENT_SEMESTER_CHECK_ID, "student_semester", sheet, None, None,
+            "student_semester_coverage", f"{student} / {semester}",
+            f"Student '{student}' has no Student Semester row for semester '{semester}'",
+        )
+        for student, semester in missing
+    ]
+    return issues, f"{len(missing)} student-semester row(s) are missing." if missing else None
+
+
+def check_elective_counts(
+    requirements: pd.DataFrame, wishes: pd.DataFrame, *, sheet: str | None, row_map: Sequence[int] | None
+) -> tuple[list[Issue], str | None]:
+    ranks = int((wishes["wish_priority"] != 0).sum())
+    issues = [
+        Issue(
+            "error", ELECTIVE_COUNT_CHECK_ID, "student_semester", sheet, excel_row_for(position, row_map),
+            "elective_count", "elective_rank_count", str(count),
+            f"Elective count {count} exceeds the {ranks} available elective ranks",
+        )
+        for position, count in enumerate(requirements["elective_count"])
+        if count > ranks
+    ]
+    return issues, f"{len(issues)} elective count(s) exceed the available ranks." if issues else None
 
 
 def check_fk(
@@ -137,5 +176,14 @@ def check_teacher_room_types(
     return issues, f"{len(issues)} teacher room preference(s) have incompatible room types:\n{examples}{suffix}"
 
 
-__all__ = ["COVERAGE_CHECK_ID", "ROOM_TYPE_CHECK_ID", "check_fk", "check_teacher_room_coverage",
-           "check_teacher_room_types"]
+__all__ = [
+    "COVERAGE_CHECK_ID",
+    "ELECTIVE_COUNT_CHECK_ID",
+    "ROOM_TYPE_CHECK_ID",
+    "STUDENT_SEMESTER_CHECK_ID",
+    "check_elective_counts",
+    "check_fk",
+    "check_student_semesters",
+    "check_teacher_room_coverage",
+    "check_teacher_room_types",
+]

@@ -9,12 +9,21 @@ from timetabling import (
     Section,
     Solution,
     StudentRequest,
+    TeacherBlock,
     TimetableState,
     UnfilledPeriod,
     construct,
     evaluate,
     search,
 )
+
+
+def planning(school):
+    return tuple(
+        TeacherBlock(teacher["teacher"], semester["semester"], "P7", "Planning")
+        for teacher in school.tables["teachers"]
+        for semester in school.tables["semesters"]
+    )
 
 
 def fixture():
@@ -29,6 +38,7 @@ def fixture():
     solution = Solution(
         (Section("A", 1, "Fall", "T1", "R1", "P1", ("S1",)), Section("B", 2, "Fall", "T2", "R2", "P2")),
         (StudentRequest("S1", "Fall", "B"),),
+        teacher_blocks=planning(school),
     )
     return school, solution
 
@@ -167,7 +177,8 @@ class SearchTests(unittest.TestCase):
                 Section("A", 1, "Fall", "T1", "R1", "P1", ("S1",)),
                 Section("B", 2, "Fall", "T3", "R2", "P2", ("S1",)),
                 Section("C", 3, "Fall", "T2", "R2", "P1"),
-            )
+            ),
+            teacher_blocks=planning(school),
         )
 
         def run(weight):
@@ -203,12 +214,15 @@ class SearchTests(unittest.TestCase):
         school, initial = fixture()
         tables = {
             **school.tables,
-            "periods": ({"period": "P1", "sort_order": 1},),
+            "periods": ({"period": "P1", "sort_order": 1}, {"period": "P7", "sort_order": 7}),
             "students": (),
             "student_wishes": (),
         }
         school = replace(school, tables=tables)
-        initial = Solution((Section("A", 1, "Fall", "T1", "R1", "P1"), Section("B", 2, "Fall", "T2", "R2", "P1")))
+        initial = Solution(
+            (Section("A", 1, "Fall", "T1", "R1", "P1"), Section("B", 2, "Fall", "T2", "R2", "P1")),
+            teacher_blocks=planning(school),
+        )
         result = search(
             school,
             initial,
@@ -226,7 +240,9 @@ class SearchTests(unittest.TestCase):
 
     def test_empty_neighborhood_and_invalid_config(self):
         school, _ = fixture()
-        result = search(school, Solution(), SearchConfig(max_iterations=20, time_limit_seconds=None))
+        result = search(
+            school, Solution(teacher_blocks=planning(school)), SearchConfig(max_iterations=20, time_limit_seconds=None)
+        )
         self.assertEqual(result.iterations, 0)
         self.assertEqual(result.termination, "no_sampled_move")
         for kwargs in (
@@ -249,7 +265,9 @@ class SearchTests(unittest.TestCase):
             {**row, "room_score": 0} for row in tables["teacher_room_preferences"]
         )
         school = replace(school, tables=tables)
-        initial = Solution(tuple(replace(section, student_ids=()) for section in initial.sections))
+        initial = Solution(
+            tuple(replace(section, student_ids=()) for section in initial.sections), teacher_blocks=planning(school)
+        )
         result = search(
             school, initial, SearchConfig(algorithm="annealing", max_iterations=50, time_limit_seconds=None)
         )

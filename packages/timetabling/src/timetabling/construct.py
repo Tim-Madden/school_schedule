@@ -9,7 +9,7 @@ from math import isfinite
 
 from timetabling.evaluation import Evaluation, evaluate
 from timetabling.input import TimetableInput, linked_offering_pairs, require_integer, require_text
-from timetabling.models import Section, Solution, StudentRequest, UnfilledPeriod
+from timetabling.models import Section, Solution, StudentRequest, TeacherBlock, UnfilledPeriod
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,54 @@ def construct(school: TimetableInput) -> ConstructionResult:
         for r in tables["teacher_period_block_preferences"]
         if require_text(r, "preference_description").strip().casefold() == "required"
     }
+    block_preferences = tables["teacher_period_block_preferences"]
+    teacher_blocks = [
+        TeacherBlock(
+            require_text(row, "teacher"),
+            require_text(row, "semester"),
+            require_text(row, "period"),
+            require_text(row, "block_reason"),
+        )
+        for row in block_preferences
+        if require_text(row, "preference_description").strip().casefold() == "required"
+    ]
+    planning_load = Counter(
+        (block.semester, block.period)
+        for block in teacher_blocks
+        if block.block_reason.strip().casefold() == "planning"
+    )
+    for teacher in teacher_limits:
+        for semester in semesters:
+            required_planning = [
+                block
+                for block in teacher_blocks
+                if block.teacher == teacher
+                and block.semester == semester
+                and block.block_reason.strip().casefold() == "planning"
+            ]
+            if required_planning:
+                continue
+            unavailable = {
+                block.period for block in teacher_blocks if block.teacher == teacher and block.semester == semester
+            }
+            scores = {
+                require_text(row, "period"): require_integer(row, "teacher_period_block_score")
+                for row in block_preferences
+                if require_text(row, "teacher") == teacher
+                and require_text(row, "semester") == semester
+                and require_text(row, "block_reason").strip().casefold() == "planning"
+            }
+            options = [period for period in periods if period not in unavailable]
+            planning = (
+                min(options, key=lambda p: (-scores.get(p, 0), planning_load[(semester, p)], periods.index(p)))
+                if options
+                else None
+            )
+            teacher_blocks.append(TeacherBlock(teacher, semester, planning, "Planning"))
+            planning_load[(semester, planning)] += 1
+    blocked_teachers.update(
+        (block.semester, block.teacher, block.period) for block in teacher_blocks if block.period is not None
+    )
     blocked_rooms = {
         (require_text(r, "semester"), require_text(r, "room"), require_text(r, "period"))
         for r in tables["room_unavailability"]
@@ -202,6 +250,23 @@ def construct(school: TimetableInput) -> ConstructionResult:
                 for oid in active:
                     sections.append(Section(f"{oid}-{number}", oid, require_text(offerings[oid], "semester")))
 
+    assigned_block_slots = {
+        (block.semester, block.teacher, block.period) for block in teacher_blocks if block.period is not None
+    }
+    for row in block_preferences:
+        if (
+            require_text(row, "block_reason").strip().casefold() != "admin"
+            or require_text(row, "preference_description").strip().casefold() == "required"
+        ):
+            continue
+        teacher, semester, period = (
+            require_text(row, "teacher"), require_text(row, "semester"), require_text(row, "period")
+        )
+        key = (semester, teacher, period)
+        if key not in occupied_teachers and key not in assigned_block_slots:
+            teacher_blocks.append(TeacherBlock(teacher, semester, period, require_text(row, "block_reason")))
+            assigned_block_slots.add(key)
+
     sections_by_course: dict[tuple[str, str], list[int]] = defaultdict(list)
     for index, section in enumerate(sections):
         if section.teacher is not None and section.room is not None and section.period is not None:
@@ -241,5 +306,6 @@ def construct(school: TimetableInput) -> ConstructionResult:
         sections=tuple(replace(section, student_ids=tuple(enrollments[i])) for i, section in enumerate(sections)),
         unmet_requests=tuple(unmet),
         unfilled_periods=tuple(unfilled),
+        teacher_blocks=tuple(teacher_blocks),
     )
     return ConstructionResult(solution, evaluate(school, solution))

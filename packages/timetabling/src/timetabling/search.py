@@ -192,6 +192,8 @@ class _SearchData:
 def search(school: TimetableInput, initial: Solution, config: SearchConfig | None = None) -> SearchResult:
     """Search for fewer hard violations, then a larger weighted soft score."""
     config = config if config is not None else SearchConfig()
+    if initial.teacher_blocks is None:
+        raise ValueError("Search requires explicit teacher blocks; start from a constructed solution")
     deadline = None if config.time_limit_seconds is None else monotonic() + config.time_limit_seconds
     rng = Random(config.seed)
     state = TimetableState(school, initial)

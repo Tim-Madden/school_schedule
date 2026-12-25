@@ -81,6 +81,8 @@ def valid_dfs() -> dict[str, pd.DataFrame]:
             [
                 {"student_id": "S1001", "semester": "Fall", "core_count": 5, "elective_count": 2},
                 {"student_id": "S1002", "semester": "Fall", "core_count": 5, "elective_count": 2},
+                {"student_id": "S1001", "semester": "Spring", "core_count": 5, "elective_count": 2},
+                {"student_id": "S1002", "semester": "Spring", "core_count": 5, "elective_count": 2},
             ]
         ),
         "student_wishes": _records(
@@ -127,6 +129,7 @@ def valid_dfs() -> dict[str, pd.DataFrame]:
             [
                 {"wish_priority": 0, "wish_description": "Required", "weight": 1000, "wish_probability": 1.00},
                 {"wish_priority": 1, "wish_description": "1st Elective", "weight": 40, "wish_probability": 0.75},
+                {"wish_priority": 2, "wish_description": "2nd Elective", "weight": 20, "wish_probability": 0.5},
             ]
         ),
     }

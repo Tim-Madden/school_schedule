@@ -13,8 +13,12 @@ from schedule_validator._version import __version__
 from schedule_validator.context import RuleContext
 from schedule_validator.cross_checks import (
     COVERAGE_CHECK_ID,
+    ELECTIVE_COUNT_CHECK_ID,
     ROOM_TYPE_CHECK_ID,
+    STUDENT_SEMESTER_CHECK_ID,
+    check_elective_counts,
     check_fk,
+    check_student_semesters,
     check_teacher_room_coverage,
     check_teacher_room_types,
 )
@@ -156,8 +160,11 @@ class _Run:
             )
             coverage = "teacher_course_preferences" in deps and "teacher_room_preferences" in deps
             room_types = all(key in deps for key in ("teacher_room_preferences", "courses", "rooms"))
+            student_semesters = all(key in deps for key in ("students", "semesters", "student_semester"))
+            elective_counts = all(key in deps for key in ("student_semester", "wishes"))
             self.total_checks = (
                 load_only + len(self.order) + len(self.spec.fk_rules) + int(coverage) + int(room_types)
+                + int(student_semesters) + int(elective_counts)
                 + (len(CAPACITY_RULES) + len(MASTER_RULES) + 2 if self.warnings else 0)
             )
             self.progress(0, self.total_checks)
@@ -333,6 +340,36 @@ class _Run:
                 )
                 self._record(ROOM_TYPE_CHECK_ID, title, "fk", GROUP_LINKS, issues, depends_on=depends_on,
                              detail=[detail] if detail else None)
+
+        keys = ("students", "semesters", "student_semester")
+        if all(key in self.spec.dependencies() for key in keys):
+            title = "Each student has one row per semester"
+            waiting = self._waiting_on(keys)
+            if waiting:
+                self._record(STUDENT_SEMESTER_CHECK_ID, title, "fk", GROUP_LINKS, [],
+                             depends_on=self._deps_ids(keys), skipped_reason=waiting)
+            else:
+                issues, detail = check_student_semesters(
+                    self.frames["students"], self.frames["semesters"], self.frames["student_semester"],
+                    sheet=self.sheets.get("student_semester"),
+                )
+                self._record(STUDENT_SEMESTER_CHECK_ID, title, "fk", GROUP_LINKS, issues,
+                             depends_on=self._deps_ids(keys), detail=[detail] if detail else None)
+
+        keys = ("student_semester", "wishes")
+        if all(key in self.spec.dependencies() for key in keys):
+            title = "Elective counts fit available ranks"
+            waiting = self._waiting_on(keys)
+            if waiting:
+                self._record(ELECTIVE_COUNT_CHECK_ID, title, "fk", GROUP_LINKS, [],
+                             depends_on=self._deps_ids(keys), skipped_reason=waiting)
+            else:
+                issues, detail = check_elective_counts(
+                    self.frames["student_semester"], self.frames["wishes"], sheet=self.sheets.get("student_semester"),
+                    row_map=self.row_maps.get("student_semester"),
+                )
+                self._record(ELECTIVE_COUNT_CHECK_ID, title, "fk", GROUP_LINKS, issues,
+                             depends_on=self._deps_ids(keys), detail=[detail] if detail else None)
 
     def _solver_and_warnings(self) -> None:
         blocked = FIX_ERRORS_FIRST if any(i.severity == "error" for i in self.issues) else None

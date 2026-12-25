@@ -31,12 +31,13 @@ The adapter snapshots validated tables as read-only rows and does not change the
 Run its synthetic tests with `python -m unittest discover -s packages/timetabling/tests`.
 
 The constructor uses `sections_expected`, listed teacher-course and teacher-room records (regardless of score),
-and weighted pairwise wish probabilities to spread conflicting courses. It assigns requested courses in priority
-order, records unmet wishes, and marks each unfilled student period as `Any` for counselor review. These are
-best-effort assignments, not an optimal schedule.
+and weighted pairwise wish probabilities to spread conflicting courses. It reserves one explicit Planning block
+per teacher and semester and all Required blocks, then assigns each optional Admin preference when its period
+is free. It assigns requested courses in priority order, records unmet wishes, and marks each unfilled student
+period as `Any` for counselor review. These are best-effort assignments, not an optimal schedule.
 
 `timetabling.evaluate(school, solution)` checks section counts, eligibility, workload, capacity, double-bookings,
-required teacher blocks, room unavailability, and linked offerings. It totals fulfilled wish weights as
+required teacher blocks, explicit planning assignments, room unavailability, and linked offerings. It totals fulfilled wish weights as
 `earned_points`. Linked offerings must have matching teacher-and-period assignments across semesters; rooms can
 differ. Sections meet every school day in their assigned period. The result lists violations and `unchecked_rules`:
 even when `confirmed_checks_passed` is true, the schedule is not yet certified feasible. Core/elective requirements
@@ -79,7 +80,8 @@ Algorithms are `descent`, `annealing`, `ils`, and `annealing_ils`. The best solu
 hard violations, then by `student points + teacher_weight * teacher points`. Teacher points sum the listed
 course and room preference scores for each fully placed section; an unlisted pairing contributes no preference
 points and is reported as a hard violation. Required constraints earn no bonus. Soft teacher period-block
-preferences are not yet scored; required blocks remain hard. Teacher and student scales are not normalized:
+preferences are not scored in search; required blocks remain hard. Explicit Planning and Admin blocks are fixed
+during search, so later moves do not add, remove, or relocate optional Admin assignments. Teacher and student scales are not normalized:
 `teacher_weight=0` ignores teacher preferences, while larger values permit larger student/teacher tradeoffs.
 A higher point total can leave more periods unfilled, so inspect both measures.
 
@@ -89,3 +91,35 @@ hard violations for soft points. The iteration and wall-clock limits bound searc
 initialization or an individual move. A fixed seed and iteration budget are reproducible when the time limit does
 not intervene. `no_sampled_move` means sampling found no move, not that no move exists. These heuristics do not
 prove optimality or feasibility, and all evaluator `unchecked_rules` still apply.
+
+## Satisfaction report
+
+After constructing or searching a solution, display aggregate metrics and an annual elective histogram:
+
+```python
+from timetabling import report_satisfaction
+
+report = report_satisfaction(school, improved.solution)  # or result.solution
+print(report.to_text())
+```
+
+The report also exposes structured values, including `annual_choices` for a UI. Each group lists its sorted annual
+choice descriptions, student count, percentage of all students, and average annual elective satisfaction.
+Only the six largest groups are shown separately; remaining groups are combined as Other. Students with no
+required annual electives remain in the population, but are excluded from the group averages, minimum, and
+population standard deviation. Those statistics are N/A when no students have an elective requirement.
+
+Teacher course, room, and Planning/Admin percentages total earned points divided by their ideal opportunities.
+Required blocks receive 3/3 when honored and 0/3 when missing or conflicting; a selected course or room marked
+Required also receives 3/3. Non-required opportunities use the highest positive non-Required lookup score as
+their ideal. Negative preferences are preserved. Unplaced
+sections earn no course or room points. The report uses explicit blocks and rejects legacy solutions without
+them; it does not treat an empty period as Planning or Admin. These reporting points do not change the search
+objective.
+
+Core satisfaction is the share of priority-0 requests fulfilled. Elective satisfaction is earned elective wish
+weight divided by the sum of the highest-ranked elective weights for each student-semester's required elective
+count. It includes assigned requested electives beyond that count, so a percentage can exceed 100%; unusual
+weight orderings can also produce this result. A required elective count must have a positive ideal point total.
+The report includes the evaluator's violations and unchecked rules: a high percentage does not mean that a
+schedule is feasible or that core/elective counts have been enforced.

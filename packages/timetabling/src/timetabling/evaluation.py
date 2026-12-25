@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from timetabling.input import TimetableInput, linked_offering_pairs
 from timetabling.input import require_integer as _int
 from timetabling.input import require_text as _str
-from timetabling.models import Section, Solution
+from timetabling.models import Section, Solution, TeacherBlock
 
 UNCHECKED_RULES = (
     "Student core/elective requirements",
@@ -99,6 +99,78 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
     return _EvaluationContext(school).evaluate(solution)
 
 
+def _block_conflict(
+    section: Section, blocks: set[tuple[str, str, str]], required: set[tuple[str, str, str]]
+) -> tuple[Violation, ...]:
+    if section.teacher is None or section.period is None:
+        return ()
+    key = (section.semester, section.teacher, section.period)
+    if key in blocks and key not in required:
+        return (
+            Violation(
+                "teacher_block_conflict",
+                f"Teacher {section.teacher!r} is teaching during an assigned block.",
+                (section.section_id,),
+            ),
+        )
+    return ()
+
+
+def _planning_violations(context: _EvaluationContext, blocks: tuple[TeacherBlock, ...]) -> tuple[Violation, ...]:
+    issues: list[Violation] = []
+    counts: Counter[tuple[str, str]] = Counter()
+    occupied: Counter[tuple[str, str, str]] = Counter()
+    represented: set[tuple[str, str, str, str]] = set()
+    for block in blocks:
+        if block.teacher not in context.teacher_limits or block.semester not in context.semesters:
+            issues.append(Violation("unknown_teacher_block", "Teacher block has an unknown teacher or semester."))
+            continue
+        if block.period not in context.periods:
+            issues.append(Violation("unplaced_teacher_block", f"Teacher {block.teacher!r} has an unplaced block."))
+            continue
+        assert block.period is not None
+        occupied[(block.semester, block.teacher, block.period)] += 1
+        reason = block.block_reason.strip().casefold()
+        represented.add((block.semester, block.teacher, block.period, reason))
+        if reason == "planning":
+            counts[(block.semester, block.teacher)] += 1
+    for key, count in occupied.items():
+        if count > 1:
+            issues.append(
+                Violation(
+                    "teacher_block_overlap",
+                    f"Teacher {key[1]!r} has overlapping blocks in {key[0]!r}, period {key[2]!r}.",
+                )
+            )
+    for semester in sorted(context.semesters):
+        for teacher in sorted(context.teacher_limits):
+            count = counts[(semester, teacher)]
+            if count != 1:
+                issues.append(
+                    Violation(
+                        "planning_count",
+                        f"Teacher {teacher!r} has {count} planning periods in {semester!r}; exactly one is required.",
+                    )
+                )
+    for row in context.school.tables["teacher_period_block_preferences"]:
+        if _str(row, "preference_description").strip().casefold() != "required":
+            continue
+        key = (
+            _str(row, "semester"),
+            _str(row, "teacher"),
+            _str(row, "period"),
+            _str(row, "block_reason").strip().casefold(),
+        )
+        if key not in represented:
+            issues.append(
+                Violation(
+                    "missing_required_block",
+                    f"Teacher {key[1]!r} is missing the required {key[3]!r} block in {key[0]!r}, period {key[2]!r}.",
+                )
+            )
+    return tuple(issues)
+
+
 def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: bool) -> Evaluation:
     offerings, room_types, rooms = context.offerings, context.room_types, context.rooms
     students, teacher_limits = context.students, context.teacher_limits
@@ -115,6 +187,11 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
     sections_by_offering: dict[int, list[Section]] = defaultdict(list)
     teacher_load: Counter[tuple[str, str]] = Counter()
     scored_requests: set[tuple[str, str, str]] = set()
+    assigned_blocks = {
+        (block.semester, block.teacher, block.period)
+        for block in solution.teacher_blocks or ()
+        if block.period is not None
+    }
 
     for section in solution.sections:
         sid = section.section_id
@@ -180,6 +257,7 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
                 issues.append(Violation("room_unavailable", f"Room {section.room!r} is unavailable.", (sid,)))
         if (section.semester, section.teacher, section.period) in blocked_teachers:
             issues.append(Violation("teacher_blocked", f"Teacher {section.teacher!r} has a required block.", (sid,)))
+        issues.extend(_block_conflict(section, assigned_blocks, blocked_teachers))
 
         student_counts = Counter(section.student_ids)
         for student, count in student_counts.items():
@@ -201,6 +279,9 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
 
     if not aggregate:
         return Evaluation(tuple(issues), sum(wish_points[requests[key]] for key in scored_requests))
+
+    if solution.teacher_blocks is not None:
+        issues.extend(_planning_violations(context, solution.teacher_blocks))
 
     for (kind, semester, period, resource), section_ids in occupancy.items():
         if len(section_ids) > 1:
@@ -252,4 +333,7 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
                     tuple(s.section_id for s in (*left, *right)),
                 )
             )
-    return Evaluation(tuple(issues), sum(wish_points[requests[key]] for key in scored_requests))
+    unchecked = UNCHECKED_RULES
+    if solution.teacher_blocks is not None:
+        unchecked = (*UNCHECKED_RULES[:-1], "Teacher non-required period preferences")
+    return Evaluation(tuple(issues), sum(wish_points[requests[key]] for key in scored_requests), unchecked)

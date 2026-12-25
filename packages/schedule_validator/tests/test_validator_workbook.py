@@ -158,15 +158,13 @@ def test_core_request_summary_uses_required_wishes_not_subjects(caplog):
 
 
 def test_student_requirement_warnings_reference_each_workbook_row(valid_dfs, workbook_builder, first_data_row):
-    second = valid_dfs["student_semester"].iloc[[0]].copy()
-    second["core_count"] = 6
-    valid_dfs["student_semester"] = pd.concat([valid_dfs["student_semester"], second], ignore_index=True)
+    valid_dfs["student_semester"].loc[0, "core_count"] = 6
 
     report = validate_workbook(workbook_builder(valid_dfs), warnings=True)
     issues = [i for i in report.warnings if i.check_id == "warning:student_requests"]
 
     assert {issue.excel_row for issue in issues if issue.table == "student_semester"} == {
-        first_data_row("student_semester") + i for i in range(3)
+        first_data_row("student_semester") + i for i in range(4)
     }
     assert any("core requests 1/6" in issue.message and "elective requests 1/2" in issue.message for issue in issues)
 
@@ -228,11 +226,12 @@ def test_teacher_room_type_check_waits_for_invalid_dependencies(valid_dfs):
     assert "Rooms tab" in check.skipped_reason
 
 
-def test_empty_student_semester_reports_requirements_unavailable(valid_dfs):
+def test_empty_student_semester_reports_missing_rows(valid_dfs):
     valid_dfs["student_semester"] = valid_dfs["student_semester"].iloc[0:0]
     report = validate_frames(valid_dfs, warnings=True)
-    issues = [i for i in report.warnings if i.check_id == "warning:student_requests"]
-    assert any(i.table == "student_semester" and "could not be checked" in i.message for i in issues)
+    issues = report.issues_for("coverage:student_semester")
+    assert len(issues) == 4
+    assert all(i.severity == "error" and i.table == "student_semester" for i in issues)
 
 
 @pytest.mark.parametrize("warnings,omit", [(True, ()), (False, ()), (True, ("rooms",))])
@@ -319,13 +318,56 @@ def test_student_semester_counts_must_be_nonnegative_integers(valid_dfs, column,
     assert report.check("table:student_semester").status == "failed"
 
 
-def test_student_semester_rejects_exact_duplicates_but_allows_different_counts(valid_dfs):
+def test_student_semester_rejects_duplicate_student_semester_even_if_counts_differ(valid_dfs):
     frame = valid_dfs["student_semester"]
     valid_dfs["student_semester"] = pd.concat([frame, frame.iloc[[0]]], ignore_index=True)
     assert validate_frames(valid_dfs, warnings=False).check("table:student_semester").status == "failed"
 
-    valid_dfs["student_semester"].loc[2, "elective_count"] = 3
-    assert validate_frames(valid_dfs, warnings=False).ok
+    valid_dfs["student_semester"].loc[len(frame), "elective_count"] = 1
+    assert validate_frames(valid_dfs, warnings=False).check("table:student_semester").status == "failed"
+
+
+def test_student_semester_requires_every_student_and_semester(valid_dfs):
+    valid_dfs["student_semester"] = valid_dfs["student_semester"].iloc[:-1]
+    report = validate_frames(valid_dfs, warnings=False)
+    issues = report.issues_for("coverage:student_semester")
+    assert len(issues) == 1
+    assert "S1002" in issues[0].message and "Spring" in issues[0].message
+
+
+def test_elective_count_must_not_exceed_available_ranks(valid_dfs):
+    valid_dfs["student_semester"].loc[0, "elective_count"] = 3
+    report = validate_frames(valid_dfs, warnings=False)
+    [issue] = report.issues_for("consistency:elective_count")
+    assert issue.column == "elective_count"
+    assert "exceeds the 2 available elective ranks" in issue.message
+
+
+def test_elective_rank_check_accepts_duplicate_dataframe_indexes():
+    from schedule_validator.frames.student_wishes_frame import StudentWishesSchema
+
+    frame = pd.DataFrame(
+        [
+            {"student_id": "S1", "semester": "Fall", "course": "A", "wish_description": "Core", "wish_priority": 0},
+            {"student_id": "S1", "semester": "Fall", "course": "B", "wish_description": "Core", "wish_priority": 0},
+            {"student_id": "S1", "semester": "Fall", "course": "C", "wish_description": "First", "wish_priority": 1},
+        ],
+        index=[0, 0, 1],
+    )
+    StudentWishesSchema.validate(frame)
+
+
+def test_elective_ranks_unique_but_core_rank_can_repeat(valid_dfs):
+    wishes = valid_dfs["student_wishes"]
+    duplicate_elective = wishes.iloc[[1]].copy()
+    duplicate_elective["course"] = "MATH101"
+    valid_dfs["student_wishes"] = pd.concat([wishes.drop(index=0), duplicate_elective], ignore_index=True)
+    report = validate_frames(valid_dfs, warnings=False)
+    assert report.check("table:student_wishes").status == "failed"
+    wishes = wishes.copy()
+    wishes.loc[1, "wish_description"] = "Required"
+    valid_dfs["student_wishes"] = wishes
+    assert validate_frames(valid_dfs, warnings=False).check("table:student_wishes").status == "passed"
 
 
 @pytest.mark.parametrize(

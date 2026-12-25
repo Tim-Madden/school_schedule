@@ -38,20 +38,29 @@ disabled, and the annealing normalization can encounter a zero denominator. The 
 needs scrutiny before any performance conclusion. Student course-request sectioning is a separate requirement that
 must be designed for our data, not assumed to be provided by the GOAL search.
 
+For conflict handling, the inspected GOAL search scores actual solution changes using KHE hard and soft constraint
+costs. Its two-period conflict graph connects meetings sharing an assigned resource and tries moves through that
+graph; it is not the same as a probability-based course-request conflict matrix. The inspected entry point starts
+from an existing archive solution. The reviewed search path does not show a lift-based course-ranking measure;
+this is not evidence that lift is inferior or that all GOAL-related code was examined.
+
 ## Decisions needed before implementing school rules
 
 Record each decision and its examples in a small set of synthetic test cases:
 
 1. **Calendar:** confirmed: every section meets every school day in the same period, and a room unavailable on any
    day is unavailable for that period. Multi-period or alternating-day courses are not yet represented.
-2. **Teacher availability:** confirmed: `Required` period blocks are hard. Other preference and planning rules,
-   including whether missing preference rows imply eligibility, remain to be decided.
+2. **Teacher availability:** confirmed: `Required` period blocks are hard; a teacher-course row grants eligibility
+   regardless of score, and only listed teacher-course-room combinations are allowed. `sections_max` applies per
+   semester. Other preference and planning rules remain to be decided.
 3. **Course and section rules:** confirmed: `sections_min <= sections_expected <= sections_max`, and section
    counts outside those bounds are hard violations. Explicitly linked offerings must have matching teacher and period
    combinations, but can have different rooms. The meanings of
    `same_grade_only` and `is_repeatable` in the solver remain to be decided.
-4. **Student requirements:** whether core/elective counts and a full seven-period day are hard requirements, how
-   requests are prioritized, and how to interpret multiple distinct requirement rows for one student-semester.
+4. **Student requirements:** confirmed: students may take courses they requested; lower wish priority comes first,
+   points come from the wish weight, and each unfilled period is `Any` for counselor review. Every student has a
+   schedule in every semester. How to enforce core/elective counts and interpret multiple distinct requirement rows
+   for one student-semester remains undecided.
 5. **Optimization policy:** relative importance of unmet requests versus preferences, and the acceptable behavior
    when no complete schedule is found.
 
@@ -69,14 +78,30 @@ multiple distinct `student_semester` rows for a student-semester, so do not sile
    - `teachers`, teacher-course/room preferences, and period-block preferences supply workloads and candidate
      assignments, according to the agreed policy.
    - `students`, `student_wishes`, `wishes`, and `student_semester` supply enrollment, priorities, and requirements.
-     Use wish probability for demand estimates only if its meaning is confirmed; do not silently treat it as an
-     actual assignment or as a score.
+     Use the product of two wish probabilities to estimate pairwise conflict volume, not as an actual assignment
+     or as the earned point score.
    - Map day-specific `room_unavailability` only after the calendar policy is settled.
 3. Reuse the validator's readiness checks and, where its assumptions match the chosen rules, its
    [SolverDimensionBuilder](../packages/schedule_validator/src/schedule_validator/dimensions/solver_dimension_builder.py).
    Verify semantics before reuse; do not assume a readiness warning proves feasibility or infeasibility.
 4. Precompute eligible candidates and demand estimates, without excluding choices based on unconfirmed assumptions.
    Fail with a specific explanation for input that the agreed v1 model cannot represent.
+
+### Future experiment: lift-based conflict ranking
+
+The previous project has a lift calculator and a repel ranking under
+`E:\school-demo-1\src\master_sched\conflicts\repel_score`. Lift compares estimated joint request volume with the
+volume expected from marginal course demand; the repel score also uses conflict volume and section-count
+tightness. Keep the current probability-product conflict volume as the baseline, and test lift alone and as part of
+a combined ranking rather than assuming either is better. Treat wish probabilities as rough estimates, not
+observed request outcomes, and do not treat these rankings as hard constraints or final solution scores.
+
+Use the same synthetic and appropriately anonymized datasets, construction settings, seeds, and search time limits
+for each variant. Compare confirmed hard violations, unfilled `Any` periods, fulfilled request weights and counts
+by priority, and runtime, both immediately after construction and after the same improvement search. Include
+low-demand and sparse pairs, lift near one, zero demand or sections, and courses with many sections; the earlier
+repel implementation can give a near-zero score at lift one despite meaningful conflict volume and can divide by
+zero for zero sections. Record results before choosing a ranking.
 
 ## Solution and scoring
 

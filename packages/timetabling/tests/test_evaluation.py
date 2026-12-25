@@ -14,6 +14,7 @@ def school():
                 {
                     "offering_id": 1,
                     "course": "Math",
+                    "room_type": "Class",
                     "semester": "Fall",
                     "sections_min": 1,
                     "sections_max": 2,
@@ -22,6 +23,7 @@ def school():
                 {
                     "offering_id": 2,
                     "course": "Math",
+                    "room_type": "Class",
                     "semester": "Spring",
                     "sections_min": 0,
                     "sections_max": 2,
@@ -30,7 +32,7 @@ def school():
             ),
             "rooms": ({"room": "R1", "room_type": "Class"}, {"room": "R2", "room_type": "Class"}),
             "room_types": ({"room_type": "Class", "seats_max": 2},),
-            "teachers": ({"teacher": "T1"}, {"teacher": "T2"}),
+            "teachers": ({"teacher": "T1", "sections_max": 3}, {"teacher": "T2", "sections_max": 3}),
             "students": ({"student_id": "S1"}, {"student_id": "S2"}, {"student_id": "S3"}),
             "periods": ({"period": "P1"}, {"period": "P2"}),
             "semesters": ({"semester": "Fall"}, {"semester": "Spring"}),
@@ -39,6 +41,24 @@ def school():
                 {"semester": "Fall", "teacher": "T1", "period": "P2", "preference_description": "Required"},
                 {"semester": "Fall", "teacher": "T2", "period": "P2", "preference_description": "Dislike"},
             ),
+            "teacher_course_preferences": (
+                {"teacher": "T1", "course": "Math"},
+                {"teacher": "T2", "course": "Math"},
+                {"teacher": "T1", "course": "Algebra II"},
+                {"teacher": "T2", "course": "Algebra II"},
+            ),
+            "teacher_room_preferences": tuple(
+                {"teacher": teacher, "course": course, "room": room}
+                for teacher in ("T1", "T2")
+                for course in ("Math", "Algebra II")
+                for room in ("R1", "R2")
+            ),
+            "student_wishes": tuple(
+                {"student_id": student, "semester": semester, "course": "Math", "wish_priority": 0}
+                for student in ("S1", "S2", "S3")
+                for semester in ("Fall", "Spring")
+            ),
+            "wishes": ({"wish_priority": 0, "weight": 12},),
         },
     )
 
@@ -62,7 +82,8 @@ class EvaluationTests(unittest.TestCase):
         result = evaluate(school(), solution)
         self.assertTrue(result.confirmed_checks_passed)
         self.assertNotIn("Linked sections across semesters", result.unchecked_rules)
-        self.assertIn("Student requirements and request fulfillment", result.unchecked_rules)
+        self.assertIn("Student core/elective requirements", result.unchecked_rules)
+        self.assertEqual(result.earned_points, 12)
 
     def test_detects_double_booking_and_capacity(self):
         solution = Solution(

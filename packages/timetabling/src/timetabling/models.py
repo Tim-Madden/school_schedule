@@ -1,6 +1,7 @@
 """Solution data structures; scheduling rules are not evaluated here."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,15 @@ class Section:
 
 
 @dataclass(frozen=True)
+class UnfilledPeriod:
+    student_id: str
+    semester: str
+    period: str
+    course: Literal["Any"] = "Any"
+
+
+@dataclass(frozen=True)
 class Solution:
     sections: tuple[Section, ...] = ()
     unmet_requests: tuple[StudentRequest, ...] = ()
+    unfilled_periods: tuple[UnfilledPeriod, ...] = ()

@@ -5,13 +5,15 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-from timetabling.input import Row, TimetableInput
+from timetabling.input import TimetableInput, linked_offering_pairs
+from timetabling.input import require_integer as _int
+from timetabling.input import require_text as _str
 from timetabling.models import Section, Solution
 
 UNCHECKED_RULES = (
-    "Student requirements and request fulfillment",
-    "Teacher eligibility and workload",
-    "Course room type, grade restrictions, and repeatability",
+    "Student core/elective requirements",
+    "Student Any period records",
+    "Course grade restrictions and repeatability",
     "Teacher planning requirements and non-required preferences",
 )
 
@@ -26,26 +28,13 @@ class Violation:
 @dataclass(frozen=True)
 class Evaluation:
     violations: tuple[Violation, ...]
+    earned_points: int = 0
     unchecked_rules: tuple[str, ...] = UNCHECKED_RULES
 
     @property
     def confirmed_checks_passed(self) -> bool:
         """Only the checks implemented here passed; this does not establish feasibility."""
         return not self.violations
-
-
-def _str(row: Row, column: str) -> str:
-    value = row[column]
-    if not isinstance(value, str):
-        raise TypeError(f"Expected text in {column!r}, got {value!r}")
-    return value
-
-
-def _int(row: Row, column: str) -> int:
-    value = row[column]
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise TypeError(f"Expected integer in {column!r}, got {value!r}")
-    return value
 
 
 def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
@@ -61,6 +50,10 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
         "semesters",
         "room_unavailability",
         "teacher_period_block_preferences",
+        "teacher_course_preferences",
+        "teacher_room_preferences",
+        "student_wishes",
+        "wishes",
     )
     missing = [name for name in required if name not in tables]
     if missing:
@@ -70,7 +63,8 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
     room_types = {_str(row, "room_type"): _int(row, "seats_max") for row in tables["room_types"]}
     rooms = {_str(row, "room"): _str(row, "room_type") for row in tables["rooms"]}
     students = {_str(row, "student_id") for row in tables["students"]}
-    teachers = {_str(row, "teacher") for row in tables["teachers"]}
+    teacher_limits = {_str(row, "teacher"): _int(row, "sections_max") for row in tables["teachers"]}
+    teachers = set(teacher_limits)
     periods = {_str(row, "period") for row in tables["periods"]}
     semesters = {_str(row, "semester") for row in tables["semesters"]}
     blocked_rooms = {
@@ -81,12 +75,23 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
         for row in tables["teacher_period_block_preferences"]
         if _str(row, "preference_description").strip().casefold() == "required"
     }
+    eligible_teachers = {(_str(row, "teacher"), _str(row, "course")) for row in tables["teacher_course_preferences"]}
+    eligible_rooms = {
+        (_str(row, "teacher"), _str(row, "course"), _str(row, "room")) for row in tables["teacher_room_preferences"]
+    }
+    wish_points = {_int(row, "wish_priority"): _int(row, "weight") for row in tables["wishes"]}
+    requests = {
+        (_str(row, "student_id"), _str(row, "semester"), _str(row, "course")): _int(row, "wish_priority")
+        for row in tables["student_wishes"]
+    }
 
     issues: list[Violation] = []
     counts: Counter[int] = Counter()
     ids: set[str] = set()
     occupancy: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
     sections_by_offering: dict[int, list[Section]] = defaultdict(list)
+    teacher_load: Counter[tuple[str, str]] = Counter()
+    scored_requests: set[tuple[str, str, str]] = set()
 
     for section in solution.sections:
         sid = section.section_id
@@ -101,9 +106,31 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
         else:
             counts[section.offering_id] += 1
             sections_by_offering[section.offering_id].append(section)
+            course = _str(offering, "course")
+            if section.teacher in teachers and (section.teacher, course) not in eligible_teachers:
+                issues.append(
+                    Violation(
+                        "teacher_ineligible", f"Teacher {section.teacher!r} is not listed for {course!r}.", (sid,)
+                    )
+                )
+            if section.room in rooms:
+                if rooms[section.room] != _str(offering, "room_type"):
+                    issues.append(
+                        Violation("room_type", f"Room {section.room!r} has the wrong type for {course!r}.", (sid,))
+                    )
+                if section.teacher in teachers and (section.teacher, course, section.room) not in eligible_rooms:
+                    issues.append(
+                        Violation(
+                            "room_ineligible",
+                            f"Room {section.room!r} is not listed for this teacher and course.",
+                            (sid,),
+                        )
+                    )
 
         if section.semester not in semesters:
             issues.append(Violation("unknown_semester", f"Section {sid!r} has an unknown semester.", (sid,)))
+        elif section.teacher in teachers:
+            teacher_load[(section.semester, section.teacher)] += 1
         period = section.period
         valid_period = period is not None and period in periods
         if period is None:
@@ -137,8 +164,17 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
                 issues.append(Violation("duplicate_student", f"Student {student!r} appears more than once.", (sid,)))
             if student not in students:
                 issues.append(Violation("unknown_student", f"Student {student!r} is unknown.", (sid,)))
-            elif period is not None and valid_period and section.semester in semesters:
-                occupancy[("student", section.semester, period, student)].append(sid)
+            else:
+                if offering is not None and section.semester == _str(offering, "semester"):
+                    request = (student, section.semester, _str(offering, "course"))
+                    if request not in requests:
+                        issues.append(
+                            Violation("unrequested_course", f"Student {student!r} did not request this course.", (sid,))
+                        )
+                    elif valid_period and section.teacher in teachers and section.room in rooms:
+                        scored_requests.add(request)
+                if period is not None and valid_period and section.semester in semesters:
+                    occupancy[("student", section.semester, period, student)].append(sid)
 
     for (kind, semester, period, resource), section_ids in occupancy.items():
         if len(section_ids) > 1:
@@ -147,6 +183,15 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
                     f"{kind}_conflict",
                     f"{kind.title()} {resource!r} is double-booked in {semester!r}, period {period!r}.",
                     tuple(section_ids),
+                )
+            )
+
+    for (semester, teacher), count in teacher_load.items():
+        if count > teacher_limits[teacher]:
+            issues.append(
+                Violation(
+                    "teacher_workload",
+                    f"Teacher {teacher!r} has {count} sections in {semester!r}; limit {teacher_limits[teacher]}.",
                 )
             )
 
@@ -160,50 +205,25 @@ def evaluate(school: TimetableInput, solution: Solution) -> Evaluation:
                 )
             )
 
-    offerings_by_course: dict[str, list[int]] = defaultdict(list)
-    for offering_id, offering in offerings.items():
-        offerings_by_course[_str(offering, "course")].append(offering_id)
-
-    checked_pairs: set[tuple[int, int]] = set()
-    for offering_id, offering in offerings.items():
-        linked_course = offering["link_across_semesters"]
-        if linked_course is None or linked_course == "":
-            continue
-        if not isinstance(linked_course, str):
-            raise TypeError("Expected text or None in 'link_across_semesters'")
-        linked_course = linked_course.strip()
-        if not linked_course:
-            continue
-        matches = [
-            other_id
-            for other_id in offerings_by_course[linked_course]
-            if _str(offerings[other_id], "semester") != _str(offering, "semester")
-        ]
-        if not matches:
-            raise ValueError(f"No offering for linked course {linked_course!r} in another semester")
-        for other_id in matches:
-            pair = (min(offering_id, other_id), max(offering_id, other_id))
-            if pair in checked_pairs:
-                continue
-            checked_pairs.add(pair)
-            left = sections_by_offering[offering_id]
-            right = sections_by_offering[other_id]
-            left_assignments = Counter(
-                (s.teacher, s.period) for s in left if s.teacher is not None and s.period is not None
-            )
-            right_assignments = Counter(
-                (s.teacher, s.period) for s in right if s.teacher is not None and s.period is not None
-            )
-            if (
-                left_assignments != right_assignments
-                or sum(left_assignments.values()) != len(left)
-                or sum(right_assignments.values()) != len(right)
-            ):
-                issues.append(
-                    Violation(
-                        "linked_sections",
-                        f"Linked offerings {offering_id} and {other_id} must have matching teachers and periods.",
-                        tuple(s.section_id for s in (*left, *right)),
-                    )
+    for offering_id, other_id in linked_offering_pairs(offerings):
+        left = sections_by_offering[offering_id]
+        right = sections_by_offering[other_id]
+        left_assignments = Counter(
+            (s.teacher, s.period) for s in left if s.teacher is not None and s.period is not None
+        )
+        right_assignments = Counter(
+            (s.teacher, s.period) for s in right if s.teacher is not None and s.period is not None
+        )
+        if (
+            left_assignments != right_assignments
+            or sum(left_assignments.values()) != len(left)
+            or sum(right_assignments.values()) != len(right)
+        ):
+            issues.append(
+                Violation(
+                    "linked_sections",
+                    f"Linked offerings {offering_id} and {other_id} must have matching teachers and periods.",
+                    tuple(s.section_id for s in (*left, *right)),
                 )
-    return Evaluation(tuple(issues))
+            )
+    return Evaluation(tuple(issues), sum(wish_points[requests[key]] for key in scored_requests))

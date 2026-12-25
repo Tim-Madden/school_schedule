@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,45 @@ from schedule_validator.errors import report_to_exception
 Scalar: TypeAlias = str | int | float | bool | None
 Row: TypeAlias = Mapping[str, Scalar]
 Table: TypeAlias = tuple[Row, ...]
+
+
+def require_text(row: Row, column: str) -> str:
+    value = row[column]
+    if not isinstance(value, str):
+        raise TypeError(f"Expected text in {column!r}, got {value!r}")
+    return value
+
+
+def require_integer(row: Row, column: str) -> int:
+    value = row[column]
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"Expected integer in {column!r}, got {value!r}")
+    return value
+
+
+def linked_offering_pairs(offerings: Mapping[int, Row]) -> tuple[tuple[int, int], ...]:
+    by_course: dict[str, list[int]] = defaultdict(list)
+    for offering_id, offering in offerings.items():
+        by_course[require_text(offering, "course")].append(offering_id)
+    pairs: set[tuple[int, int]] = set()
+    for offering_id, offering in offerings.items():
+        linked_course = offering["link_across_semesters"]
+        if linked_course is None or linked_course == "":
+            continue
+        if not isinstance(linked_course, str):
+            raise TypeError("Expected text or None in 'link_across_semesters'")
+        linked_course = linked_course.strip()
+        if not linked_course:
+            continue
+        matches = [
+            other_id
+            for other_id in by_course[linked_course]
+            if require_text(offerings[other_id], "semester") != require_text(offering, "semester")
+        ]
+        if not matches:
+            raise ValueError(f"No offering for linked course {linked_course!r} in another semester")
+        pairs.update((min(offering_id, other_id), max(offering_id, other_id)) for other_id in matches)
+    return tuple(sorted(pairs))
 
 
 @dataclass(frozen=True)

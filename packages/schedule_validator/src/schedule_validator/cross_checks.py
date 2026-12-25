@@ -64,14 +64,12 @@ def check_teacher_room_coverage(
     sheet: str | None,
     row_map: Sequence[int] | None,
 ) -> tuple[list[Issue], str | None]:
-    """Every teacher/course pair with a positive course score needs at least one Teacher Room Preferences row."""
+    """Every listed teacher/course pair needs at least one Teacher Room Preferences row."""
     have = set(zip(trp["teacher"], trp["course"], strict=True))
     issues: list[Issue] = []
     missing_pairs: list[tuple[str, str]] = []
-    for position, (teacher, course, score) in enumerate(
-        zip(tcp["teacher"], tcp["course"], tcp["teacher_course_score"], strict=True)
-    ):
-        if score > 0 and (teacher, course) not in have:
+    for position, (teacher, course) in enumerate(zip(tcp["teacher"], tcp["course"], strict=True)):
+        if (teacher, course) not in have:
             if (teacher, course) not in missing_pairs:
                 missing_pairs.append((teacher, course))
             issues.append(

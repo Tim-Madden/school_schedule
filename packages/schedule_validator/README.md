@@ -87,19 +87,24 @@ Checks run in this order:
    `core_count` and `elective_count`: priority 0 is core, other priorities are elective, regardless of subject.
    Semesters with no wishes count as zero. Each row is checked independently when a student-semester has
    different requirement rows; student-semesters without a requirement row cannot be checked.
-   Teacher eligibility requires a positive course-preference score, as in
-   the master solver. Home subject is not used to determine eligibility or teacher capacity, although it remains a
-   required input field for active teachers.
+   A teacher is eligible for a course when a teacher-course preference row exists, regardless of score. A room is
+   eligible for that teacher and course when a teacher-room preference row exists, regardless of score. Home subject
+   is not used to determine eligibility or teacher capacity, although it remains a required input field for active
+   teachers. These eligibility rules may differ from older master solver versions.
    The seat-availability check sums each request's `wish_probability` by course and semester: for example, a 5%
    wish contributes 0.05 estimated seats. It compares that total with the maximum sections times room capacity.
-   The 1c readiness checks use each semester offering's `sections_expected`, since 1c fixes that many sections.
+   The 1c-inspired readiness checks use each semester offering's `sections_expected`. They assume each teacher
+   has a planning period, which a required block can satisfy. Unlike these checks, the baseline constructor does
+   not yet enforce a separate planning period. Eligibility also follows the record-based rules above rather than
+   necessarily matching older 1c solver versions.
    They check room-type availability, shared eligible-teacher capacity, and shared room-period capacity using
-   qualified teachers' positive room preferences and availability. They also flag offerings with no willing
+   qualified teachers' listed room preferences and availability. They also flag offerings with no eligible
    teacher, insufficient eligible-teacher time, no compatible teacher-room-period combination, insufficient
    room-period slots, and incompatible fixed counts for linked offerings. A missing matching room is reported
    separately because the current master model can schedule such an offering without a room.
-   These are necessary-condition checks, not a complete solver: passing them does not prove a schedule exists.
-   They are not applicable as proofs of infeasibility to solve modes that allow different section counts.
+   These are necessary-condition checks under their stated assumptions, not a complete solver: passing them does
+   not prove a schedule exists. They are not proofs of infeasibility for solve modes that use different section
+   counts or do not require a planning period.
 
 `Schedule_Long` is not required. Extra named ranges are ignored.
 

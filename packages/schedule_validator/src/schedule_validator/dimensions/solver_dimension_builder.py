@@ -285,7 +285,7 @@ class SolverDimensionBuilder:
         course_to_teachers: dict[str, set[int]] = {}
         for row in self.frames.teacher_course_preferences.itertuples(index=False):
             teacher_index = teacher_indices.get(row.teacher)
-            if teacher_index is not None and row.teacher_course_score > 0:
+            if teacher_index is not None:
                 course_to_teachers.setdefault(row.course, set()).add(teacher_index)
         return [sorted(course_to_teachers.get(course, set())) for course in course_names]
 
@@ -390,7 +390,7 @@ class SolverDimensionBuilder:
             if no_teacher_courses:
                 names = [course_names[i - 1] for i in no_teacher_courses]
                 parts.append(
-                    f"Courses with NO valid teachers with a positive course preference: "
+                    f"Courses with NO listed eligible teachers: "
                     f"{no_teacher_courses} | names: {names}"
                 )
             if no_room_courses:

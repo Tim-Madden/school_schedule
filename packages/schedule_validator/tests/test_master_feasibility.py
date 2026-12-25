@@ -29,7 +29,7 @@ def _checks(
     if room_preferences is None:
         room_preferences = [
             (teacher, course, room, 1)
-            for teacher, course, score in preferences if score > 0
+            for teacher, course, score in preferences
             for room, _ in rooms
         ]
     dims = SimpleNamespace(
@@ -93,7 +93,7 @@ def test_shared_preferred_room_bottleneck_and_added_room_preference():
     assert checks.shared_room_period_capacity() == []
 
 
-def test_shared_room_capacity_respects_course_and_room_scores_and_blocks():
+def test_shared_room_capacity_includes_listed_nonpositive_preferences():
     checks = _checks(
         [("A", "Fall", "Lab", 2, 2, None)],
         [("T1", "A", 1), ("T2", "A", 0)],
@@ -101,9 +101,7 @@ def test_shared_room_capacity_respects_course_and_room_scores_and_blocks():
         teacher_blocks=[("T1", "Fall", "P1", "Required")],
         room_blocks=[("R1", "Fall", "P2"), ("R1", "Fall", "P2")],
     )
-    message = checks.shared_room_period_capacity()[0]
-    assert "share only 1 available room-period slots (shortfall 1)" in message
-    assert "Compatible rooms: R1" in message
+    assert checks.shared_room_period_capacity() == []
 
 
 def test_teacher_assignment_finds_shared_eligibility_bottleneck():
@@ -145,13 +143,13 @@ def test_teacher_flow_matches_exhaustive_small_assignments():
                     assert all(t in cut_teachers for i in cut_offerings for t in eligible[i])
 
 
-def test_offering_without_positive_course_preference():
+def test_offering_with_zero_course_preference_is_eligible():
     checks = _checks(
         [("A", "Fall", "Lab", 1, 1, None), ("B", "Fall", "Lab", 0, 0, None)],
         [("T1", "A", 0)],
     )
     messages = checks.offerings_without_willing_teachers()
-    assert len(messages) == 1 and "'A'" in messages[0]
+    assert messages == []
 
 
 def test_offering_teacher_capacity_accounts_for_planning_and_required_blocks():
@@ -165,7 +163,7 @@ def test_offering_teacher_capacity_accounts_for_planning_and_required_blocks():
     assert checks._teacher_capacity("Fall", 0) == 2
 
 
-def test_teacher_room_period_requires_positive_room_score_and_common_availability():
+def test_teacher_room_period_requires_listed_room_and_common_availability():
     checks = _checks(
         [("A", "Fall", "Lab", 1, 1, None)],
         [("T1", "A", 1)],
@@ -178,7 +176,7 @@ def test_teacher_room_period_requires_positive_room_score_and_common_availabilit
         [("A", "Fall", "Lab", 1, 1, None)], [("T1", "A", 1)],
         rooms=(("R1", "Lab"),), room_preferences=[("T1", "A", "R1", 0)],
     )
-    assert len(checks.offering_teacher_room_periods()) == 1
+    assert checks.offering_teacher_room_periods() == []
 
 
 def test_offering_room_capacity_accounts_for_room_unavailability():
@@ -248,10 +246,16 @@ def test_qualified_teachers_need_not_match_their_home_subject(valid_dfs):
 
 
 @pytest.mark.parametrize("preference", ["Dislike", "Neutral"])
-def test_home_subject_does_not_make_a_teacher_eligible(valid_dfs, preference):
+def test_listed_teacher_is_eligible_regardless_of_preference_score(valid_dfs, preference):
     valid_dfs["teacher_course_preferences"].loc[
         valid_dfs["teacher_course_preferences"]["course"] == "MATH101", "preference_description"
     ] = preference
     report = validate_frames(valid_dfs)
-    assert report.check("rule:assignable_courses").status == "failed"
-    assert "MATH101" in report.issues_for("rule:assignable_courses")[0].message
+    assert report.check("rule:assignable_courses").status == "passed"
+
+
+def test_nonpositive_course_preference_still_requires_a_listed_room(valid_dfs):
+    valid_dfs["teacher_course_preferences"].loc[0, "preference_description"] = "Dislike"
+    valid_dfs["teacher_room_preferences"] = valid_dfs["teacher_room_preferences"].iloc[1:].copy()
+    report = validate_frames(valid_dfs, warnings=False)
+    assert report.check("coverage:teacher_room_preferences").status == "failed"

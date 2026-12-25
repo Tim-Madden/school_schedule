@@ -16,7 +16,7 @@ MASTER_RULES: tuple[tuple[str, str], ...] = (
     ("room_type_capacity", "1c room-type availability"),
     ("shared_room_period_capacity", "1c shared preferred-room availability"),
     ("teacher_assignment_capacity", "1c eligible-teacher capacity"),
-    ("offerings_without_willing_teachers", "1c offerings without a willing teacher"),
+    ("offerings_without_willing_teachers", "1c offerings without an eligible teacher"),
     ("offering_teacher_capacity", "1c individual offering teacher capacity"),
     ("offering_teacher_room_periods", "1c teacher-room-period compatibility"),
     ("offering_room_capacity", "1c individual offering room capacity"),
@@ -100,7 +100,7 @@ def _teacher_flow(
 
 
 class MasterFeasibilityChecks:
-    """Conservative checks matching the hard-section-count, room-assignment 1c configuration."""
+    """Fixed-section readiness checks using listed eligibility and a 1c-style planning period."""
 
     def __init__(self, data: RuleContext) -> None:
         self.d = data
@@ -115,7 +115,7 @@ class MasterFeasibilityChecks:
         indexes = {name: i for i, name in enumerate(self.teachers)}
         result: dict[str, list[int]] = defaultdict(list)
         for row in self.d.teacher_course_preferences.itertuples(index=False):
-            if row.teacher_course_score > 0 and str(row.teacher) in indexes:
+            if str(row.teacher) in indexes:
                 result[str(row.course)].append(indexes[str(row.teacher)])
         return dict(result)
 
@@ -139,7 +139,6 @@ class MasterFeasibilityChecks:
         return {
             (str(row.teacher), str(row.course), str(row.room))
             for row in self.d.teacher_room_preferences.itertuples(index=False)
-            if row.room_score > 0
         }
 
     def _teacher_periods(self, semester: str, teacher: int) -> set[str]:
@@ -213,9 +212,9 @@ class MasterFeasibilityChecks:
                 preferred_rooms = ", ".join(sorted({self.rooms[slots[i][0]] for i in deficient_slots})) or "none"
                 messages.append(
                     f"Semester '{semester}': {need} fixed '{room_type}' sections share only {capacity} "
-                    f"available room-period slots (shortfall {need - capacity}) with current positive "
+                    f"available room-period slots (shortfall {need - capacity}) with current listed "
                     f"teacher-course and teacher-room preferences. Courses: {courses}. "
-                    f"Compatible rooms: {preferred_rooms}. Consider positive room preferences for other matching rooms."
+                    f"Compatible rooms: {preferred_rooms}. Consider listing other matching rooms."
                 )
         return messages
 
@@ -243,7 +242,7 @@ class MasterFeasibilityChecks:
     def offerings_without_willing_teachers(self) -> list[str]:
         return [
             f"Semester '{row.semester}': '{row.course}' has {row.sections_expected} fixed sections "
-            "but no teacher with a positive course preference."
+            "but no teacher listed for the course."
             for row in self.offerings.itertuples(index=False)
             if int(row.sections_expected) > 0 and not self._eligible_teachers.get(str(row.course))
         ]
@@ -286,7 +285,7 @@ class MasterFeasibilityChecks:
                 for r in rooms
             ):
                 messages.append(
-                    f"Semester '{semester}': '{course}' has no positive teacher-room preference "
+                    f"Semester '{semester}': '{course}' has no listed teacher-room preference "
                     "with a period when both are available."
                 )
         return messages

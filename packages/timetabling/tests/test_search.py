@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import replace
 from random import Random
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_construct import small_school
 from timetabling import (
@@ -16,6 +16,7 @@ from timetabling import (
     evaluate,
     search,
 )
+from timetabling.search import _SearchData
 
 
 def planning(school):
@@ -44,6 +45,23 @@ def fixture():
 
 
 class SearchTests(unittest.TestCase):
+    def test_search_can_add_a_second_repeatable_section(self):
+        school, initial = fixture()
+        a, b = school.tables["course_offerings"]
+        school = replace(school, tables={
+            **school.tables,
+            "course_offerings": ({**a, "is_repeatable": True, "sections_max": 2}, b),
+        })
+        initial = replace(initial, sections=(*initial.sections, Section("A2", 1, "Fall", "T2", "R1", "P3")))
+        state = TimetableState(school, initial)
+        rng = Mock()
+        rng.choice.side_effect = ("B", ("S1", "Fall", "A"), "A2")
+        rng.randrange.return_value = 3
+        token = _SearchData(school, initial).propose(state, rng)
+        self.assertIsNotNone(token)
+        self.assertEqual(state.section("A2").student_ids, ("S1",))
+        self.assertEqual(state.evaluation.earned_points, 24)
+
     def test_new_student_moves_are_reversible_and_update_evaluation(self):
         school, initial = fixture()
         state = TimetableState(school, initial)

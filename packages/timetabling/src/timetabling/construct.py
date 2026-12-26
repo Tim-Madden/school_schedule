@@ -8,7 +8,14 @@ from itertools import combinations
 from math import isfinite
 
 from timetabling.evaluation import Evaluation, evaluate
-from timetabling.input import TimetableInput, linked_offering_pairs, require_integer, require_text
+from timetabling.input import (
+    TimetableInput,
+    course_repeatability,
+    grade_allowed,
+    linked_offering_pairs,
+    require_integer,
+    require_text,
+)
 from timetabling.linked_students import linked_section_components
 from timetabling.models import Section, Solution, StudentRequest, TeacherBlock, UnfilledPeriod
 
@@ -28,6 +35,7 @@ def construct(school: TimetableInput) -> ConstructionResult:
     )
     semesters = tuple(require_text(r, "semester") for r in tables["semesters"])
     students = tuple(require_text(r, "student_id") for r in tables["students"])
+    student_rows = {require_text(row, "student_id"): row for row in tables["students"]}
     teacher_limits = {require_text(r, "teacher"): require_integer(r, "sections_max") for r in tables["teachers"]}
     room_types = {require_text(r, "room"): require_text(r, "room_type") for r in tables["rooms"]}
     capacities = {require_text(r, "room_type"): require_integer(r, "seats_max") for r in tables["room_types"]}
@@ -286,6 +294,7 @@ def construct(school: TimetableInput) -> ConstructionResult:
                     if (
                         section.period not in assigned_periods
                         and len(enrollments[index]) < capacities[room_types[room]]
+                        and grade_allowed(student_rows[student], offerings[section.offering_id])
                     ):
                         eligible.append(index)
                 if not eligible:
@@ -308,6 +317,26 @@ def construct(school: TimetableInput) -> ConstructionResult:
                 index = section_indices[sid]
                 enrollments[index] = [student for student in enrollments[index] if student in common]
             handled.add(component)
+    repeatable = course_repeatability(offerings)
+    kept: set[tuple[str, str]] = set()
+    processed: set[tuple[str, ...]] = set()
+    for section in sections:
+        component = components.get(section.section_id, (section.section_id,))
+        if not component or component in processed:
+            continue
+        processed.add(component)
+        indices = tuple(section_indices[sid] for sid in component)
+        courses = {
+            require_text(offerings[sections[index].offering_id], "course")
+            for index in indices
+            if not repeatable[require_text(offerings[sections[index].offering_id], "course")]
+        }
+        for student in tuple(enrollments[indices[0]]):
+            if any((student, course) in kept for course in courses):
+                for index in indices:
+                    enrollments[index].remove(student)
+            else:
+                kept.update((student, course) for course in courses)
     final_sections = tuple(replace(section, student_ids=tuple(enrollments[i])) for i, section in enumerate(sections))
     fulfilled = {
         (student, section.semester, require_text(offerings[section.offering_id], "course"))

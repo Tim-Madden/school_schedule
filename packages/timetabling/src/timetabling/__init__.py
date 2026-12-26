@@ -1,7 +1,7 @@
 """Timetabling models and input adapter."""
 
 from timetabling.construct import ConstructionResult, construct
-from timetabling.evaluation import Evaluation, Violation, evaluate
+from timetabling.evaluation import Evaluation, RequirementSummary, Violation, evaluate
 from timetabling.input import TimetableInput, from_report, load_workbook
 from timetabling.models import Section, Solution, StudentRequest, TeacherBlock, UnfilledPeriod
 from timetabling.moves import TimetableState
@@ -13,6 +13,7 @@ __all__ = [
     "ChoiceGroup",
     "ConstructionResult",
     "Evaluation",
+    "RequirementSummary",
     "Satisfaction",
     "SatisfactionReport",
     "SearchConfig",

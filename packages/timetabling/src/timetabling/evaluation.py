@@ -5,15 +5,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-from timetabling.input import TimetableInput, linked_offering_pairs
+from timetabling.input import TimetableInput, course_repeatability, grade_allowed, linked_offering_pairs
 from timetabling.input import require_integer as _int
 from timetabling.input import require_text as _str
+from timetabling.linked_students import linked_section_components
 from timetabling.models import Section, Solution, TeacherBlock
 
 UNCHECKED_RULES = (
     "Student core/elective requirements",
-    "Student Any period records",
-    "Course grade restrictions and repeatability",
     "Teacher planning requirements and non-required preferences",
 )
 
@@ -26,10 +25,19 @@ class Violation:
 
 
 @dataclass(frozen=True)
+class RequirementSummary:
+    missing_core_requests: int
+    core_shortfall: int
+    elective_shortfall: int
+
+
+@dataclass(frozen=True)
 class Evaluation:
     violations: tuple[Violation, ...]
     earned_points: int = 0
     unchecked_rules: tuple[str, ...] = UNCHECKED_RULES
+    record_issues: tuple[Violation, ...] = ()
+    requirements: RequirementSummary | None = None
 
     @property
     def confirmed_checks_passed(self) -> bool:
@@ -64,9 +72,11 @@ class _EvaluationContext:
         if missing:
             raise ValueError(f"Missing validated tables: {', '.join(missing)}")
         self.offerings = {_int(row, "offering_id"): row for row in tables["course_offerings"]}
+        self.repeatable = course_repeatability(self.offerings)
         self.room_types = {_str(row, "room_type"): _int(row, "seats_max") for row in tables["room_types"]}
         self.rooms = {_str(row, "room"): _str(row, "room_type") for row in tables["rooms"]}
         self.students = {_str(row, "student_id") for row in tables["students"]}
+        self.student_rows = {_str(row, "student_id"): row for row in tables["students"]}
         self.teacher_limits = {_str(row, "teacher"): _int(row, "sections_max") for row in tables["teachers"]}
         self.periods = {_str(row, "period") for row in tables["periods"]}
         self.semesters = {_str(row, "semester") for row in tables["semesters"]}
@@ -89,6 +99,20 @@ class _EvaluationContext:
             (_str(row, "student_id"), _str(row, "semester"), _str(row, "course")): _int(row, "wish_priority")
             for row in tables["student_wishes"]
         }
+        self.requirements: dict[tuple[str, str], tuple[int, int]] | None = None
+        if "student_semester" in tables:
+            rows = tables["student_semester"]
+            self.requirements = {
+                (_str(row, "student_id"), _str(row, "semester")):
+                (_int(row, "core_count"), _int(row, "elective_count"))
+                for row in rows
+            }
+            if len(self.requirements) != len(rows) or set(self.requirements) != {
+                (student, semester) for student in self.students for semester in self.semesters
+            }:
+                raise ValueError("Student Semester must contain exactly one row for every student and semester")
+            if any(core < 0 or elective < 0 for core, elective in self.requirements.values()):
+                raise ValueError("Student requirements must be nonnegative")
 
     def evaluate(self, solution: Solution, *, aggregate: bool = True) -> Evaluation:
         return _evaluate(self, solution, aggregate=aggregate)
@@ -136,6 +160,76 @@ def _linked_student_violations(left: list[Section], right: list[Section]) -> tup
             )
         )
     return tuple(violations)
+
+
+def _repeatability_violations(context: _EvaluationContext, sections: tuple[Section, ...]) -> tuple[Violation, ...]:
+    components = linked_section_components(context.offerings, sections)
+    occurrences: dict[tuple[str, str], dict[tuple[str, ...], list[str]]] = defaultdict(lambda: defaultdict(list))
+    for section in sections:
+        offering = context.offerings.get(section.offering_id)
+        if offering is None or section.semester != _str(offering, "semester"):
+            continue
+        course = _str(offering, "course")
+        if context.repeatable[course]:
+            continue
+        component = components.get(section.section_id) or (section.section_id,)
+        for student in set(section.student_ids) & context.students:
+            occurrences[(student, course)][component].append(section.section_id)
+    return tuple(
+        Violation(
+            "nonrepeatable_course",
+            f"Student {student!r} has more than one enrollment in non-repeatable course {course!r}.",
+            tuple(sid for component in groups.values() for sid in component),
+        )
+        for (student, course), groups in occurrences.items() if len(groups) > 1
+    )
+
+
+def _requirement_summary(
+    context: _EvaluationContext, scored_requests: Counter[tuple[str, str, str]]
+) -> RequirementSummary | None:
+    if context.requirements is None:
+        return None
+    counts: Counter[tuple[str, str, bool]] = Counter()
+    for key, count in scored_requests.items():
+        if key in context.requests:
+            counts[(key[0], key[1], context.requests[key] == 0)] += (
+                count if context.repeatable[key[2]] else min(count, 1)
+            )
+    return RequirementSummary(
+        sum(rank == 0 and not scored_requests[key] for key, rank in context.requests.items()),
+        sum(max(0, core - counts[(*key, True)]) for key, (core, _) in context.requirements.items()),
+        sum(max(0, elective - counts[(*key, False)]) for key, (_, elective) in context.requirements.items()),
+    )
+
+
+def _any_record_issues(context: _EvaluationContext, solution: Solution) -> tuple[Violation, ...]:
+    occupied = {
+        (student, section.semester, section.period)
+        for section in solution.sections
+        if section.teacher in context.teacher_limits and section.room in context.rooms and section.period in context.periods
+        for student in set(section.student_ids) if student in context.students
+    }
+    expected = {
+        (student, semester, period)
+        for student in context.students for semester in context.semesters for period in context.periods
+    } - occupied
+    actual: Counter[tuple[str, str, str]] = Counter()
+    issues: list[Violation] = []
+    for record in solution.unfilled_periods:
+        key = (record.student_id, record.semester, record.period)
+        if record.course != "Any":
+            issues.append(Violation("invalid_any_record", f"Unfilled period {key!r} must use 'Any'."))
+        else:
+            actual[key] += 1
+    for key, count in sorted(actual.items()):
+        if count > 1:
+            issues.append(Violation("duplicate_any_record", f"Unfilled period {key!r} is recorded {count} times."))
+        if key not in expected:
+            issues.append(Violation("extra_any_record", f"Unfilled period {key!r} is not an empty student slot."))
+    for key in sorted(expected - actual.keys()):
+        issues.append(Violation("missing_any_record", f"Empty student slot {key!r} is missing its Any record."))
+    return tuple(issues)
 
 
 def _planning_violations(context: _EvaluationContext, blocks: tuple[TeacherBlock, ...]) -> tuple[Violation, ...]:
@@ -208,7 +302,7 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
     occupancy: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
     sections_by_offering: dict[int, list[Section]] = defaultdict(list)
     teacher_load: Counter[tuple[str, str]] = Counter()
-    scored_requests: set[tuple[str, str, str]] = set()
+    scored_requests: Counter[tuple[str, str, str]] = Counter()
     assigned_blocks = {
         (block.semester, block.teacher, block.period)
         for block in solution.teacher_blocks or ()
@@ -289,21 +383,29 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
                 issues.append(Violation("unknown_student", f"Student {student!r} is unknown.", (sid,)))
             else:
                 if offering is not None and section.semester == _str(offering, "semester"):
+                    if not grade_allowed(context.student_rows[student], offering):
+                        issues.append(Violation(
+                            "student_grade_restricted", f"Student {student!r} is not eligible for this grade.", (sid,)
+                        ))
                     request = (student, section.semester, _str(offering, "course"))
                     if request not in requests:
                         issues.append(
                             Violation("unrequested_course", f"Student {student!r} did not request this course.", (sid,))
                         )
                     elif valid_period and section.teacher in teachers and section.room in rooms:
-                        scored_requests.add(request)
+                        if context.repeatable[request[2]]:
+                            scored_requests[request] += 1
+                        else:
+                            scored_requests[request] = 1
                 if period is not None and valid_period and section.semester in semesters:
                     occupancy[("student", section.semester, period, student)].append(sid)
 
     if not aggregate:
-        return Evaluation(tuple(issues), sum(wish_points[requests[key]] for key in scored_requests))
+        return Evaluation(tuple(issues), sum(wish_points[requests[key]] * count for key, count in scored_requests.items()))
 
     if solution.teacher_blocks is not None:
         issues.extend(_planning_violations(context, solution.teacher_blocks))
+    issues.extend(_repeatability_violations(context, solution.sections))
 
     for (kind, semester, period, resource), section_ids in occupancy.items():
         if len(section_ids) > 1:
@@ -356,7 +458,10 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
                 )
             )
         issues.extend(_linked_student_violations(left, right))
-    unchecked = UNCHECKED_RULES
+    unchecked = UNCHECKED_RULES if context.requirements is None else UNCHECKED_RULES[1:]
     if solution.teacher_blocks is not None:
-        unchecked = (*UNCHECKED_RULES[:-1], "Teacher non-required period preferences")
-    return Evaluation(tuple(issues), sum(wish_points[requests[key]] for key in scored_requests), unchecked)
+        unchecked = (*unchecked[:-1], "Teacher non-required period preferences")
+    return Evaluation(
+        tuple(issues), sum(wish_points[requests[key]] * count for key, count in scored_requests.items()), unchecked,
+        _any_record_issues(context, solution), _requirement_summary(context, scored_requests),
+    )

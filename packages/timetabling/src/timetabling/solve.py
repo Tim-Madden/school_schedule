@@ -11,7 +11,14 @@ from typing import TYPE_CHECKING
 
 from timetabling.construct import construct
 from timetabling.evaluation import Evaluation, evaluate
-from timetabling.input import TimetableInput, linked_offering_pairs, require_integer, require_text
+from timetabling.input import (
+    TimetableInput,
+    course_repeatability,
+    grade_allowed,
+    linked_offering_pairs,
+    require_integer,
+    require_text,
+)
 from timetabling.linked_students import linked_section_components
 from timetabling.models import Section, Solution, StudentRequest, TeacherBlock, UnfilledPeriod
 
@@ -29,6 +36,10 @@ class SolveConfig:
     feedback_seconds: float = 30.0
     joint_seconds: float = 30.0
     joint_courses: int = 6
+    joint_rounds: int = 3
+    joint_students: int = 20
+    joint_fairness: bool = True
+    joint_resource_courses: int = 0
 
     def __post_init__(self) -> None:
         for value in (self.master_seconds, self.student_seconds, self.feedback_seconds):
@@ -42,8 +53,16 @@ class SolveConfig:
             raise ValueError("workers must be a positive integer")
         if isinstance(self.feedback_rounds, bool) or not isinstance(self.feedback_rounds, int) or self.feedback_rounds < 0:
             raise ValueError("feedback_rounds must be a nonnegative integer")
-        if isinstance(self.joint_courses, bool) or not isinstance(self.joint_courses, int) or self.joint_courses < 0:
-            raise ValueError("joint_courses must be a nonnegative integer")
+        for name in ("joint_courses", "joint_resource_courses"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        for name in ("joint_rounds", "joint_students"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if not isinstance(self.joint_fairness, bool):
+            raise TypeError("joint_fairness must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -83,12 +102,15 @@ class SolveResult:
     joint_scope: str = "disabled"
     phase_reports: tuple[OptimizationPhase, ...] = ()
     timings: SolveTimings | None = field(default=None, compare=False)
+    joint_attempts: int = 0
+    joint_improvements: int = 0
 
     @property
     def checked_requirements_met(self) -> bool:
         """Confirmed checks and student deficits pass, not necessarily every school rule."""
         return (
             self.evaluation.confirmed_checks_passed
+            and not self.evaluation.record_issues
             and self.missing_core_requests == 0
             and self.core_shortfall == 0
             and self.elective_shortfall == 0
@@ -113,6 +135,7 @@ def _master(
     feedback: Mapping[tuple[str, str, str], int] | None = None,
     joint_phases: list[OptimizationPhase] | None = None,
     joint_courses: frozenset[tuple[str, str]] | None = None,
+    joint_students: frozenset[str] | None = None,
     phase_reports: list[OptimizationPhase] | None = None,
     phase_prefix: str = "master",
 ) -> tuple[Solution, str]:
@@ -189,6 +212,10 @@ def _master(
                 if room_types[room] != room_type:
                     continue
                 for period in periods:
+                    if (joint_phases is not None and joint_courses is not None
+                            and (section.semester, course) not in joint_courses
+                            and (teacher, room, period) != (section.teacher, section.room, section.period)):
+                        continue
                     slot = (section.semester, teacher, period)
                     if slot in required_slots or (section.semester, room, period) in unavailable_rooms:
                         continue
@@ -260,7 +287,8 @@ def _master(
 
         refined_joint = refine_joint(
             school, initial, model, solver, options, unplaced, planning, mismatches, pairs,
-            remaining, config.seed, config.workers, joint_phases, joint_courses,
+            remaining, config.seed, config.workers, joint_phases, joint_courses, joint_students,
+            config.joint_fairness,
         )
         if refined_joint is None:
             return initial, "JOINT_NO_SOLUTION"
@@ -503,6 +531,7 @@ def _students(
     offerings = {require_integer(row, "offering_id"): row for row in tables["course_offerings"]}
     periods = tuple(require_text(row, "period") for row in tables["periods"])
     students = tuple(require_text(row, "student_id") for row in tables["students"])
+    student_rows = {require_text(row, "student_id"): row for row in tables["students"]}
     semesters = tuple(require_text(row, "semester") for row in tables["semesters"])
     rooms = {require_text(row, "room"): require_text(row, "room_type") for row in tables["rooms"]}
     teachers = {require_text(row, "teacher") for row in tables["teachers"]}
@@ -524,6 +553,7 @@ def _students(
         require_integer(row, "wish_priority") for row in tables["student_wishes"]
     }
     sections_by_course: dict[tuple[str, str], list[int]] = defaultdict(list)
+    repeatable = course_repeatability(offerings)
     for index, section in enumerate(master.sections):
         offering = offerings.get(section.offering_id)
         if (
@@ -536,11 +566,11 @@ def _students(
     by_section: dict[int, list[cp_model.IntVar]] = defaultdict(list)
     by_requirement: dict[tuple[str, str, bool], list[cp_model.IntVar]] = defaultdict(list)
     by_request: dict[tuple[str, str, str], list[cp_model.IntVar]] = defaultdict(list)
+    by_student_course: dict[tuple[str, str], list[cp_model.IntVar]] = defaultdict(list)
     variables: list[tuple[cp_model.IntVar, tuple[str, str, str], int]] = []
     groups: list[tuple[cp_model.IntVar, tuple[tuple[tuple[str, str, str], int], ...]]] = []
     groups_by_request: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     seen_groups: set[tuple[str, tuple[int, ...]]] = set()
-    core_vars = []
     section_indices = {section.section_id: index for index, section in enumerate(master.sections)}
     components = linked_section_components(offerings, master.sections)
     placed = {index for indices in sections_by_course.values() for index in indices}
@@ -567,10 +597,15 @@ def _students(
                 continue
             if any(request not in requests for request, _ in entries):
                 continue
+            if any(not grade_allowed(student_rows[student], offerings[master.sections[item].offering_id])
+                   for _, item in entries):
+                continue
             seen_groups.add(group_key)
             variable = model.NewBoolVar(f"enrollment_{len(groups)}")
             group_number = len(groups)
             groups.append((variable, entries))
+            for group_course in {request[2] for request, _ in entries if not repeatable[request[2]]}:
+                by_student_course[(student, group_course)].append(variable)
             for request, item in entries:
                 section = master.sections[item]
                 assert section.period is not None
@@ -581,14 +616,18 @@ def _students(
                 by_section[item].append(variable)
                 rank = requests[request]
                 by_requirement[(student, section.semester, rank == 0)].append(variable)
-                if rank == 0:
-                    core_vars.append(variable)
-    for choices in by_request.values():
+    for choices in by_student_course.values():
         model.AddAtMostOne(choices)
+    core_vars = []
+    for key, rank in requests.items():
+        if rank == 0 and by_request.get(key):
+            fulfilled = model.NewBoolVar(f"core_fulfilled_{len(core_vars)}")
+            model.AddMaxEquality(fulfilled, by_request[key])
+            core_vars.append((fulfilled, key))
     for key in preserve_core:
         if requests.get(key) != 0:
             raise ValueError("Only requested core courses can be preserved")
-        model.Add(sum(by_request.get(key, ())) == 1)
+        model.Add(sum(by_request.get(key, ())) >= 1)
     for values in by_slot.values():
         model.AddAtMostOne(values)
     for index, values in by_section.items():
@@ -601,92 +640,148 @@ def _students(
             deficit = model.NewIntVar(0, count, f"deficit_{len(deficits)}")
             model.Add(deficit >= count - sum(by_requirement.get((*key, core), ())))
             deficits.append((deficit, key, core, count))
-    soft_span = 2 * sum(abs(weights[requests[key]]) for _, key, _ in variables)
-    requirement_bound = sum(core + elective for core, elective in requirements.values())
-    deficit_weight = soft_span + 1
-    core_weight = (requirement_bound + 1) * deficit_weight
-    maximum_objective = core_weight * len(core_vars) + deficit_weight * requirement_bound + soft_span
-    if maximum_objective >= 2**62:
-        raise ValueError("Student requirement and preference weights exceed the supported optimization range")
-    model.Maximize(
-        core_weight * sum(core_vars) - deficit_weight * sum(item[0] for item in deficits)
-        + sum(weights[requests[key]] * variable for variable, key, _ in variables)
-    )
+    if sum(abs(weights[requests[key]]) for _, key, _ in variables) >= 2**62:
+        raise ValueError("Student preference weights exceed the supported optimization range")
     greedy: set[tuple[tuple[str, str, str], int]] = set()
     greedy_slots: set[tuple[str, str, str]] = set()
     greedy_counts: Counter[int] = Counter()
     greedy_fulfilled: set[tuple[str, str, str]] = set()
-    for key in sorted(requests, key=lambda item: (requests[item] != 0, requests[item], item)):
-        if key in greedy_fulfilled:
-            continue
+    greedy_courses: set[tuple[str, str]] = set()
+    greedy_groups: set[int] = set()
+
+    def choose(key: tuple[str, str, str]) -> bool:
         candidates = [
             number for number in groups_by_request[key]
-            if all(
-                request not in greedy_fulfilled
+            if number not in greedy_groups and all(
+                (repeatable[request[2]] or (request[0], request[2]) not in greedy_courses)
                 and (request[0], request[1], master.sections[index].period) not in greedy_slots
                 and master.sections[index].room is not None
                 and greedy_counts[index] < capacity[rooms[master.sections[index].room]]
                 for request, index in groups[number][1]
             )
         ]
-        if candidates:
-            number = min(
-                candidates,
-                key=lambda item: (sum(greedy_counts[index] for _, index in groups[item][1]), item),
-            )
-            for request, index in groups[number][1]:
-                greedy.add((request, index))
-                greedy_fulfilled.add(request)
-                greedy_counts[index] += 1
-                period = master.sections[index].period
-                assert period is not None
-                greedy_slots.add((request[0], request[1], period))
-    for variable, entries in groups:
-        model.AddHint(variable, int(entries[0] in greedy))
-    greedy_requirements = Counter(
-        (key[0], key[1], requests[key] == 0) for key, _ in greedy
+        if not candidates:
+            return False
+        number = min(candidates, key=lambda item: (sum(greedy_counts[index] for _, index in groups[item][1]), item))
+        greedy_groups.add(number)
+        for request, index in groups[number][1]:
+            greedy.add((request, index))
+            greedy_fulfilled.add(request)
+            if not repeatable[request[2]]:
+                greedy_courses.add((request[0], request[2]))
+            greedy_counts[index] += 1
+            period = master.sections[index].period
+            assert period is not None
+            greedy_slots.add((request[0], request[1], period))
+        return True
+
+    ordered_requests = sorted(requests, key=lambda item: (requests[item] != 0, requests[item], item))
+    for key in ordered_requests:
+        if key not in greedy_fulfilled:
+            choose(key)
+    for key in ordered_requests:
+        if key[2] in repeatable and repeatable[key[2]]:
+            while choose(key):
+                pass
+    def quality(assignments: set[tuple[tuple[str, str, str], int]]) -> tuple[int, int, int]:
+        counts = Counter((key[0], key[1], requests[key] == 0) for key, _ in assignments)
+        shortfall = sum(max(0, count - counts[(*key, core)]) for _, key, core, count in deficits)
+        return (
+            len({key for key, _ in assignments if requests[key] == 0}),
+            -shortfall,
+            sum(weights[requests[key]] for key, _ in assignments),
+        )
+
+    def hint(assignments: set[tuple[tuple[str, str, str], int]]) -> None:
+        model.ClearHints()
+        fulfilled = {key for key, _ in assignments}
+        counts = Counter((key[0], key[1], requests[key] == 0) for key, _ in assignments)
+        for variable, entries in groups:
+            model.AddHint(variable, int(entries[0] in assignments))
+        for variable, key in core_vars:
+            model.AddHint(variable, int(key in fulfilled))
+        for variable, key, core, count in deficits:
+            model.AddHint(variable, max(0, count - counts[(*key, core)]))
+
+    core_objective = sum(variable for variable, _ in core_vars)
+    deficit_objective = sum(item[0] for item in deficits)
+    wish_objective = sum(weights[requests[key]] * variable for variable, key, _ in variables)
+    objectives = (
+        ("core_requests", True, core_objective),
+        ("requirement_shortfall", False, deficit_objective),
+        ("wish_points", True, wish_objective),
     )
-    for variable, key, core, count in deficits:
-        model.AddHint(variable, max(0, count - greedy_requirements[(*key, core)]))
-    solver = _solver(config.student_seconds, config.seed, config.workers)
-    status = solver.Solve(model)
-    name = solver.StatusName(status)
-    if phase_reports is not None:
-        phase_reports.append(OptimizationPhase(
-            f"{phase_prefix}_assignment", name,
-            solver.ObjectiveValue() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
-            solver.BestObjectiveBound() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
-        ))
-    if status == cp_model.MODEL_INVALID:
-        raise ValueError(f"Invalid student assignment model: {model.Validate()}")
-    if status == cp_model.INFEASIBLE:
-        if preserve_core:
-            return master, name, False
-        raise RuntimeError("Student assignment model is unexpectedly infeasible")
-    has_solution = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
-    greedy_preserves_core = preserve_core.issubset({key for key, _ in greedy})
-    if has_solution:
-        selected = {(key, index) for variable, key, index in variables if solver.Value(variable)}
-
-        def quality(assignments: set[tuple[tuple[str, str, str], int]]) -> tuple[int, int, int]:
-            counts = Counter((key[0], key[1], requests[key] == 0) for key, _ in assignments)
-            shortfall = sum(max(0, count - counts[(*key, core)]) for _, key, core, count in deficits)
-            return (
-                sum(1 for key, _ in assignments if requests[key] == 0),
-                -shortfall,
-                sum(weights[requests[key]] for key, _ in assignments),
-            )
-
-        if greedy_preserves_core and quality(greedy) > quality(selected):
-            has_solution = False
-    elif not greedy_preserves_core:
-        return master, name, False
+    incumbent = greedy if preserve_core.issubset(greedy_fulfilled) else None
+    used_greedy = incumbent is not None
+    found_solver_solution = False
+    statuses: list[str] = []
+    deadline = monotonic() + config.student_seconds
+    hint(greedy)
+    for index, (label, maximize, objective) in enumerate(objectives):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            name = "TIME_LIMIT"
+            statuses.append(name)
+            if phase_reports is not None:
+                phase_reports.append(OptimizationPhase(f"{phase_prefix}_{label}", name))
+            continue
+        if index == 0 and incumbent is not None and quality(incumbent)[0] == len(core_vars):
+            name = "OPTIMAL"
+            value = len(core_vars)
+            if phase_reports is not None:
+                phase_reports.append(OptimizationPhase(f"{phase_prefix}_{label}", name, value, value))
+        elif index == 1 and incumbent is not None and quality(incumbent)[1] == 0:
+            name = "OPTIMAL"
+            if phase_reports is not None:
+                phase_reports.append(OptimizationPhase(f"{phase_prefix}_{label}", name, 0, 0))
+        else:
+            if maximize:
+                model.Maximize(objective)
+            else:
+                model.Minimize(objective)
+            seconds = remaining if index == 2 or incumbent is None else remaining / 2
+            solver = _solver(seconds, config.seed, config.workers)
+            status = solver.Solve(model)
+            name = solver.StatusName(status)
+            found = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+            if phase_reports is not None:
+                phase_reports.append(OptimizationPhase(
+                    f"{phase_prefix}_{label}", name,
+                    solver.ObjectiveValue() if found else None,
+                    solver.BestObjectiveBound() if found else None,
+                ))
+            if status == cp_model.MODEL_INVALID:
+                raise ValueError(f"Invalid student assignment model: {model.Validate()}")
+            if status == cp_model.INFEASIBLE:
+                if index == 0 and preserve_core:
+                    return master, name, False
+                raise RuntimeError("Student assignment model is unexpectedly infeasible")
+            if found:
+                found_solver_solution = True
+                selected = {(key, item) for variable, key, item in variables if solver.Value(variable)}
+                if incumbent is None or quality(selected) >= quality(incumbent):
+                    incumbent = selected
+                    used_greedy = False
+            if incumbent is None:
+                return master, name, False
+        statuses.append(name)
+        assert incumbent is not None
+        hint(incumbent)
+        model.Add(core_objective >= quality(incumbent)[0])
+        if index == 1:
+            model.Add(deficit_objective <= -quality(incumbent)[1])
+    assert incumbent is not None
+    if len(statuses) == len(objectives) and all(status == "OPTIMAL" for status in statuses):
+        name = "OPTIMAL"
+    elif found_solver_solution:
+        name = "FEASIBLE"
+    else:
+        name = next((status for status in reversed(statuses) if status != "OPTIMAL"), "UNKNOWN")
     enrollment: dict[int, list[str]] = defaultdict(list)
     fulfilled: set[tuple[str, str, str]] = set()
     occupied: set[tuple[str, str, str]] = set()
     for variable, key, index in variables:
-        selected = bool(solver.Value(variable)) if has_solution else (key, index) in greedy
-        if selected:
+        if (key, index) in incumbent:
             enrollment[index].append(key[0])
             fulfilled.add(key)
             period = master.sections[index].period
@@ -699,11 +794,65 @@ def _students(
         for student in students for semester in semesters for period in periods
         if (student, semester, period) not in occupied
     )
-    return Solution(sections, unmet, unfilled, master.teacher_blocks), name, not has_solution
+    return Solution(sections, unmet, unfilled, master.teacher_blocks), name, used_greedy
+
+
+def _core_bottlenecks(school: TimetableInput, solution: Solution) -> Counter[tuple[str, str, str]]:
+    tables = school.tables
+    offerings = {require_integer(row, "offering_id"): row for row in tables["course_offerings"]}
+    students = {require_text(row, "student_id"): row for row in tables["students"]}
+    requests = {
+        (require_text(row, "student_id"), require_text(row, "semester"), require_text(row, "course")):
+        require_integer(row, "wish_priority")
+        for row in tables["student_wishes"]
+    }
+    sections = {section.section_id: section for section in solution.sections}
+    components = linked_section_components(offerings, solution.sections)
+    by_course: dict[tuple[str, str], list[Section]] = defaultdict(list)
+    occupied: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    fulfilled: set[tuple[str, str, str]] = set()
+    for section in solution.sections:
+        offering = offerings.get(section.offering_id)
+        if (offering is None or require_text(offering, "semester") != section.semester
+                or section.teacher is None or section.room is None or section.period is None):
+            continue
+        course = require_text(offering, "course")
+        by_course[(section.semester, course)].append(section)
+        for student in section.student_ids:
+            fulfilled.add((student, section.semester, course))
+            occupied[(student, section.semester, section.period)].add(course)
+    bottlenecks: Counter[tuple[str, str, str]] = Counter()
+    for key, rank in requests.items():
+        if rank != 0 or key in fulfilled:
+            continue
+        student, semester, course = key
+        conflicts: set[tuple[str, str, str]] = set()
+        for section in by_course[(semester, course)]:
+            component = components.get(section.section_id, (section.section_id,))
+            if not component:
+                continue
+            linked = [sections[sid] for sid in component]
+            if any(
+                item.teacher is None or item.room is None or item.period is None
+                or (student, item.semester, require_text(offerings[item.offering_id], "course")) not in requests
+                or not grade_allowed(students[student], offerings[item.offering_id])
+                for item in linked
+            ):
+                continue
+            for item in linked:
+                assert item.period is not None
+                target_course = require_text(offerings[item.offering_id], "course")
+                for blocking_course in occupied[(student, item.semester, item.period)]:
+                    if blocking_course != target_course:
+                        first, second = sorted((target_course, blocking_course))
+                        conflicts.add((item.semester, first, second))
+        bottlenecks.update(conflicts)
+    return bottlenecks
 
 
 def _elective_bottlenecks(school: TimetableInput, solution: Solution) -> Counter[tuple[str, str, str]]:
     offerings = {require_integer(row, "offering_id"): row for row in school.tables["course_offerings"]}
+    repeatable = course_repeatability(offerings)
     requests: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(list)
     for row in school.tables["student_wishes"]:
         requests[(require_text(row, "student_id"), require_text(row, "semester"))].append(
@@ -729,10 +878,12 @@ def _elective_bottlenecks(school: TimetableInput, solution: Solution) -> Counter
         enrolled = assigned.get(key, ())
         enrolled_courses = {course for course, _ in enrolled}
         elective_courses = {course for course, rank in wishes if rank != 0}
-        if len(enrolled_courses & elective_courses) >= require_integer(row, "elective_count"):
+        if sum(course in elective_courses for course, _ in enrolled) >= require_integer(row, "elective_count"):
             continue
         conflicts: set[tuple[str, str, str]] = set()
-        for course in elective_courses - enrolled_courses:
+        for course in elective_courses:
+            if course in enrolled_courses and not repeatable[course]:
+                continue
             for section in sections_by_course.get((key[1], course), ()):
                 for blocking_course, period in enrolled:
                     if section.period == period and blocking_course != course:
@@ -770,24 +921,19 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
             for student in section.student_ids
         }
 
-    def deficits(candidate: Solution) -> tuple[int, int, int]:
-        fulfilled = fulfilled_requests(candidate)
-        counts: Counter[tuple[str, str, bool]] = Counter(
-            (student, semester, requests[(student, semester, course)] == 0)
-            for student, semester, course in fulfilled if (student, semester, course) in requests
+    def deficits(assessment: Evaluation) -> tuple[int, int, int]:
+        if assessment.requirements is None:
+            raise ValueError("Student Semester requirements are required for solving")
+        return (
+            assessment.requirements.missing_core_requests,
+            assessment.requirements.core_shortfall,
+            assessment.requirements.elective_shortfall,
         )
-        missing_core = sum(1 for key, rank in requests.items() if rank == 0 and key not in fulfilled)
-        core_shortfall = elective_shortfall = 0
-        for row in school.tables["student_semester"]:
-            key = (require_text(row, "student_id"), require_text(row, "semester"))
-            core_shortfall += max(0, require_integer(row, "core_count") - counts[(*key, True)])
-            elective_shortfall += max(0, require_integer(row, "elective_count") - counts[(*key, False)])
-        return missing_core, core_shortfall, elective_shortfall
 
     assessment = evaluate(school, solution)
     baseline_assessment = evaluate(school, initial)
-    missing_core, core_shortfall, elective_shortfall = deficits(solution)
-    baseline_deficits = deficits(initial)
+    missing_core, core_shortfall, elective_shortfall = deficits(assessment)
+    baseline_deficits = deficits(baseline_assessment)
     quality = (
         len(assessment.violations), missing_core, core_shortfall + elective_shortfall,
         -assessment.earned_points,
@@ -807,7 +953,7 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
     feedback_deadline = monotonic() + config.feedback_seconds
     if config.feedback_rounds and assessment.violations:
         feedback_status = "master_incomplete"
-    elif config.feedback_rounds and elective_shortfall == 0:
+    elif config.feedback_rounds and missing_core == 0 and core_shortfall == 0 and elective_shortfall == 0:
         feedback_status = "requirements_met"
     else:
         for attempt in range(config.feedback_rounds):
@@ -815,7 +961,9 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
             if remaining <= 0.1:
                 feedback_status = "time_limit"
                 break
-            bottlenecks = _elective_bottlenecks(school, solution)
+            bottlenecks = _core_bottlenecks(school, solution) if missing_core else Counter()
+            if not bottlenecks:
+                bottlenecks = _elective_bottlenecks(school, solution)
             if not bottlenecks:
                 feedback_status = "no_bottlenecks"
                 break
@@ -855,7 +1003,7 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
                 feedback_status = "student_no_solution"
                 continue
             candidate_evaluation = evaluate(school, candidate)
-            next_missing, next_core, next_elective = deficits(candidate)
+            next_missing, next_core, next_elective = deficits(candidate_evaluation)
             candidate_quality = (
                 len(candidate_evaluation.violations), next_missing, next_core + next_elective,
                 -candidate_evaluation.earned_points,
@@ -867,7 +1015,7 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
                 used_baseline = False
                 feedback_improvements += 1
                 feedback_status = "round_limit"
-                if elective_shortfall == 0:
+                if missing_core == 0 and core_shortfall == 0 and elective_shortfall == 0:
                     feedback_status = "requirements_met"
                     break
             else:
@@ -877,44 +1025,73 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
     joint_phases: list[OptimizationPhase] = []
     used_joint = False
     joint_scope = "disabled"
+    joint_attempts = joint_improvements = 0
     if config.joint_seconds:
-        from timetabling.joint import select_joint_courses
+        from timetabling.joint import select_student_neighborhood
+        from timetabling.satisfaction import report_satisfaction
 
-        selected_courses = (
-            select_joint_courses(school, solution, config.joint_courses) if config.joint_courses else None
-        )
-        joint_scope = f"neighborhood ({len(selected_courses)} course-semesters)" if selected_courses is not None else "full"
-        joint_config = replace(config, master_seconds=config.joint_seconds, feedback_rounds=0)
-        candidate, joint_status = _master(
-            school, solution, joint_config, joint_phases=joint_phases, joint_courses=selected_courses
-        )
-        protected = {key for key in fulfilled_requests(solution) if requests.get(key) == 0}
-        if (joint_status in ("OPTIMAL", "FEASIBLE") and len(joint_phases) > 1
-                and protected.issubset(fulfilled_requests(candidate))):
-            from timetabling.satisfaction import report_satisfaction
+        def rank(candidate: Solution, candidate_assessment: Evaluation) -> tuple:
+            missing, core, elective = deficits(candidate_assessment)
+            report = report_satisfaction(school, candidate)
+            total = 0
+            for score in (report.overall, report.elective):
+                if score.ideal > 0:
+                    scaled = abs(score.earned) * 10000 // score.ideal
+                    total += scaled if score.earned >= 0 else -scaled
+            minimum = report.lowest_student_elective_percent
+            average = report.mean_student_elective_percent
+            fairness = (
+                -(minimum if minimum is not None else 0), report.lowest_student_count,
+                -(average if average is not None else 0),
+            ) if config.joint_fairness else ()
+            any_periods = (len(candidate.unfilled_periods),) if config.joint_fairness else ()
+            return (len(candidate_assessment.violations), missing, core, *fairness, elective, *any_periods, -total)
 
-            def balanced(candidate: Solution) -> int:
-                report = report_satisfaction(school, candidate)
-                total = 0
-                for score in (report.overall, report.elective):
-                    if score.ideal > 0:
-                        scaled = abs(score.earned) * 10000 // score.ideal
-                        total += scaled if score.earned >= 0 else -scaled
-                return total
-
-            candidate_evaluation = evaluate(school, candidate)
-            next_missing, next_core, next_elective = deficits(candidate)
-            candidate_rank = (
-                len(candidate_evaluation.violations), next_missing, next_core, next_elective, -balanced(candidate)
+        deadline = monotonic() + config.joint_seconds
+        rounds = config.joint_rounds if config.joint_courses else 1
+        offset = 0
+        for attempt in range(rounds):
+            remaining = deadline - monotonic()
+            if remaining <= 0.1:
+                break
+            selected_courses = selected_students = None
+            if config.joint_courses:
+                selected_courses, selected_students, offset = select_student_neighborhood(
+                    school, solution, config.joint_courses, config.joint_students, offset,
+                    config.joint_fairness, config.joint_resource_courses,
+                )
+                joint_scope = "student-centered neighborhoods"
+            else:
+                joint_scope = "full"
+            remaining = deadline - monotonic()
+            if remaining <= 0.1:
+                break
+            joint_config = replace(
+                config, master_seconds=remaining / (rounds - attempt),
+                seed=(config.seed + attempt) % 2**31, feedback_rounds=0,
             )
-            incumbent_rank = (
-                len(assessment.violations), missing_core, core_shortfall, elective_shortfall, -balanced(solution)
+            phases: list[OptimizationPhase] = []
+            joint_attempts += 1
+            candidate, joint_status = _master(
+                school, solution, joint_config, joint_phases=phases,
+                joint_courses=selected_courses, joint_students=selected_students,
             )
-            if candidate_rank < incumbent_rank:
-                solution, assessment = candidate, candidate_evaluation
-                missing_core, core_shortfall, elective_shortfall = next_missing, next_core, next_elective
-                used_baseline = used_greedy = False
-                used_joint = True
+            joint_phases.extend(replace(phase, name=f"round_{attempt + 1}_{phase.name}") for phase in phases)
+            protected = {key for key in fulfilled_requests(solution) if requests.get(key) == 0}
+            if (joint_status in ("OPTIMAL", "FEASIBLE") and len(phases) > 1
+                    and protected.issubset(fulfilled_requests(candidate))):
+                candidate_evaluation = evaluate(school, candidate)
+                next_missing, next_core, next_elective = deficits(candidate_evaluation)
+                candidate_rank = rank(candidate, candidate_evaluation)
+                incumbent_rank = rank(solution, assessment)
+                if candidate_rank < incumbent_rank:
+                    solution, assessment = candidate, candidate_evaluation
+                    missing_core, core_shortfall, elective_shortfall = next_missing, next_core, next_elective
+                    used_baseline = used_greedy = False
+                    used_joint = True
+                    joint_improvements += 1
+                    if config.joint_fairness:
+                        offset = 0
     joint_seconds = perf_counter() - joint_started if joint_started is not None else None
     timings = SolveTimings(
         construction_seconds, master_seconds, student_seconds, feedback_seconds, joint_seconds,
@@ -924,4 +1101,5 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
         solution, assessment, master_status, student_status, used_greedy, used_baseline, missing_core,
         core_shortfall, elective_shortfall, feedback_attempts, feedback_improvements, feedback_status,
         tuple(joint_phases), used_joint, joint_scope, tuple(phase_reports), timings,
+        joint_attempts, joint_improvements,
     )

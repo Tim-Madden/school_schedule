@@ -56,8 +56,9 @@ Record each decision and its examples in a small set of synthetic test cases:
    assign optional Admin preferences when their periods are free.
 3. **Course and section rules:** confirmed: `sections_min <= sections_expected <= sections_max`, and section
    counts outside those bounds are hard violations. Explicitly linked offerings must have matching teacher and period
-   combinations, but can have different rooms. The meanings of
-   `same_grade_only` and `is_repeatable` in the solver remain to be decided.
+   combinations, but can have different rooms. Restrict grades only when `same_grade_only` is true and a course
+   grade is present. Non-repeatable courses may be taken once per student-year, counting a linked sequence once;
+   requested repeatable courses may be taken in multiple sections, with points and requirement credit per section.
 4. **Student requirements:** confirmed: students may take courses they requested; lower wish priority comes first,
    points come from the wish weight, and each unfilled period is `Any` for counselor review. Every student has a
    schedule in every semester and exactly one requirement row per student-semester. Linked sections must enroll

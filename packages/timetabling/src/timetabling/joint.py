@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from fractions import Fraction
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from timetabling.input import linked_offering_pairs, require_integer, require_text
+from timetabling.input import course_repeatability, grade_allowed, linked_offering_pairs, require_integer, require_text
+from timetabling.linked_students import linked_section_components
 
 if TYPE_CHECKING:
     from ortools.sat.python import cp_model
 
     from timetabling.input import TimetableInput
-    from timetabling.models import Solution
+    from timetabling.models import Section, Solution
     from timetabling.solve import OptimizationPhase
 
 
@@ -68,6 +70,170 @@ def select_joint_courses(school: TimetableInput, initial: Solution, limit: int) 
     return frozenset(selected)
 
 
+def select_student_neighborhood(
+    school: TimetableInput, initial: Solution, course_limit: int, student_limit: int, offset: int,
+    fairness_first: bool = True, resource_course_limit: int = 0,
+) -> tuple[frozenset[tuple[str, str]], frozenset[str], int]:
+    from timetabling.satisfaction import _annual_elective_totals
+
+    tables = school.tables
+    offerings = {require_integer(row, "offering_id"): row for row in tables["course_offerings"]}
+    repeatable = course_repeatability(offerings)
+    weights = {require_integer(row, "wish_priority"): require_integer(row, "weight") for row in tables["wishes"]}
+    requests: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(list)
+    for row in tables["student_wishes"]:
+        requests[(require_text(row, "student_id"), require_text(row, "semester"))].append(
+            (require_text(row, "course"), require_integer(row, "wish_priority"))
+        )
+    sections: dict[tuple[str, str], list[Section]] = defaultdict(list)
+    enrolled: dict[tuple[str, str], list[Section]] = defaultdict(list)
+    for section in initial.sections:
+        offering = offerings.get(section.offering_id)
+        if offering is None or section.period is None or section.teacher is None or section.room is None:
+            continue
+        course = require_text(offering, "course")
+        sections[(section.semester, course)].append(section)
+        for student in section.student_ids:
+            enrolled[(student, section.semester)].append(section)
+    requirements = {
+        (require_text(row, "student_id"), require_text(row, "semester")):
+        (require_integer(row, "core_count"), require_integer(row, "elective_count"))
+        for row in tables["student_semester"]
+    }
+    students = {require_text(row, "student_id"): row for row in tables["students"]}
+    request_ranks = {
+        (student, semester, course): rank
+        for (student, semester), wishes in requests.items() for course, rank in wishes
+    }
+    components = linked_section_components(offerings, initial.sections)
+    sections_by_id = {section.section_id: section for section in initial.sections}
+
+    def eligible_component(student: str, section: Section) -> tuple[Section, ...]:
+        component = components.get(section.section_id)
+        if component == ():
+            return ()
+        members = tuple(sections_by_id[section_id] for section_id in component) if component else (section,)
+        if any(
+            item.period is None or item.teacher is None or item.room is None
+            or (student, item.semester, require_text(offerings[item.offering_id], "course")) not in request_ranks
+            or not grade_allowed(students[student], offerings[item.offering_id])
+            for item in members
+        ):
+            return ()
+        return members
+
+    fulfilled: Counter[tuple[str, str, str]] = Counter()
+    for (student, semester), student_sections in enrolled.items():
+        for section in student_sections:
+            course = require_text(offerings[section.offering_id], "course")
+            key = (student, semester, course)
+            if repeatable[course]:
+                fulfilled[key] += 1
+            else:
+                fulfilled[key] = 1
+    earned, ideal = _annual_elective_totals(
+        {key: counts[1] for key, counts in requirements.items()}, weights, request_ranks, fulfilled,
+    )
+    priorities: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    unresolved: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
+    eligible: dict[tuple[str, str, str], list[Section]] = defaultdict(list)
+    for (student, semester), wishes in requests.items():
+        assigned = Counter(require_text(offerings[s.offering_id], "course") for s in enrolled[(student, semester)])
+        ranks = dict(wishes)
+        core_count = sum(count for course, count in assigned.items() if ranks.get(course) == 0)
+        elective_count = sum(count for course, count in assigned.items() if course in ranks and ranks[course] != 0)
+        required_core, required_elective = requirements[(student, semester)]
+        priorities[student][1] += max(0, required_core - core_count) + max(0, required_elective - elective_count)
+        for course, rank in wishes:
+            missing = assigned[course] == 0
+            needs_repeat = repeatable[course] and (rank != 0 or core_count < required_core)
+            if not missing and not needs_repeat:
+                continue
+            candidates = [
+                section for section in sections[(semester, course)]
+                if student not in section.student_ids and eligible_component(student, section)
+            ]
+            if not candidates:
+                continue
+            if rank == 0 and missing:
+                priorities[student][0] += 1
+            if missing:
+                priorities[student][2] += weights[rank]
+            unresolved[student].append((rank, semester, course))
+            eligible[(student, semester, course)] = candidates
+    if fairness_first:
+        ranked = sorted(unresolved, key=lambda student: (
+            -priorities[student][0],
+            0 if ideal[student] > 0 else 1,
+            Fraction(earned[student], ideal[student]) if ideal[student] > 0 else Fraction(),
+            -priorities[student][1], -priorities[student][2], student,
+        ))
+    else:
+        ranked = sorted(unresolved, key=lambda student: (*(-value for value in priorities[student]), student))
+    if not ranked:
+        return select_joint_courses(school, initial, course_limit), frozenset(), offset
+    start = offset % len(ranked)
+    count = min(student_limit, len(ranked))
+    targets = [ranked[(start + index) % len(ranked)] for index in range(count)]
+    selected: set[tuple[str, str]] = set()
+    for student in targets:
+        for _, semester, course in sorted(unresolved[student]):
+            key = (semester, course)
+            if len(selected) >= course_limit and key not in selected:
+                continue
+            selected.add(key)
+            target_sections = (
+                member for section in eligible[(student, semester, course)]
+                for member in eligible_component(student, section)
+            )
+            blockers = sorted({
+                (member.semester, require_text(offerings[section.offering_id], "course"))
+                for member in target_sections for section in enrolled[(student, member.semester)]
+                if section.period == member.period
+            })
+            for blocker in blockers:
+                if len(selected) >= course_limit:
+                    break
+                selected.add(blocker)
+    keys = {
+        offering: (require_text(row, "semester"), require_text(row, "course"))
+        for offering, row in offerings.items()
+    }
+    pairs = linked_offering_pairs(offerings)
+
+    def include_linked() -> None:
+        changed = True
+        while changed:
+            changed = False
+            for left, right in pairs:
+                if keys[left] in selected or keys[right] in selected:
+                    before = len(selected)
+                    selected.update((keys[left], keys[right]))
+                    changed |= len(selected) != before
+
+    include_linked()
+    if fairness_first and resource_course_limit:
+        seeds = [section for key in selected for section in sections[key]]
+        teachers = {(section.semester, section.teacher) for section in seeds}
+        rooms = {(section.semester, section.room) for section in seeds}
+        scores: Counter[tuple[str, str]] = Counter()
+        for section in initial.sections:
+            if section.offering_id not in keys or section.teacher is None or section.room is None:
+                continue
+            key = keys[section.offering_id]
+            if key not in selected:
+                scores[key] += 2 * ((section.semester, section.teacher) in teachers)
+                scores[key] += (section.semester, section.room) in rooms
+        selected.update(key for key, score in scores.most_common(resource_course_limit) if score)
+        include_linked()
+    unlocked = set(targets)
+    if fairness_first:
+        for key in selected:
+            for section in sections[key]:
+                unlocked.update(section.student_ids)
+    return frozenset(selected), frozenset(unlocked), offset + count
+
+
 def refine_joint(
     school: TimetableInput,
     initial: Solution,
@@ -83,10 +249,12 @@ def refine_joint(
     workers: int,
     phases: list[OptimizationPhase],
     selected_courses: frozenset[tuple[str, str]] | None,
+    selected_students: frozenset[str] | None = None,
+    fairness_first: bool = True,
 ) -> tuple[cp_model.CpSolver, str, dict[int, list[str]]] | None:
     from ortools.sat.python import cp_model
 
-    from timetabling.satisfaction import report_satisfaction
+    from timetabling.satisfaction import _annual_elective_totals, report_satisfaction
     from timetabling.solve import OptimizationPhase, _solver
 
     deadline = monotonic() + seconds
@@ -96,6 +264,17 @@ def refine_joint(
         (require_text(row, "student_id"), require_text(row, "semester"), require_text(row, "course")):
         require_integer(row, "wish_priority") for row in tables["student_wishes"]
     }
+    repeatable = course_repeatability(offerings)
+    roots = {offering_id: offering_id for offering_id in offerings}
+    for left, right in pairs:
+        old, new = roots[right], roots[left]
+        for offering_id, root in roots.items():
+            if root == old:
+                roots[offering_id] = new
+    representatives: dict[tuple[int, str], int] = {}
+    for offering_id, offering in offerings.items():
+        key = (roots[offering_id], require_text(offering, "course"))
+        representatives[key] = min(offering_id, representatives.get(key, offering_id))
     weights = {require_integer(row, "wish_priority"): require_integer(row, "weight") for row in tables["wishes"]}
     capacities = {require_text(row, "room_type"): require_integer(row, "seats_max") for row in tables["room_types"]}
     requirements = {
@@ -103,12 +282,18 @@ def refine_joint(
         (require_integer(row, "core_count"), require_integer(row, "elective_count"))
         for row in tables["student_semester"]
     }
+    student_rows = {require_text(row, "student_id"): row for row in tables["students"]}
     initial_report = report_satisfaction(school, initial)
     initial_fulfilled = {
         (student, section.semester, require_text(offerings[section.offering_id], "course"))
         for section in initial.sections if section.offering_id in offerings and section.teacher is not None
         and section.room is not None and section.period is not None for student in section.student_ids
     }
+    initial_counts = Counter(
+        (student, section.semester, require_text(offerings[section.offering_id], "course"))
+        for section in initial.sections if section.offering_id in offerings and section.teacher is not None
+        and section.room is not None and section.period is not None for student in set(section.student_ids)
+    )
     cost = (len(pairs) + 1) * sum(unplaced) + sum(mismatches)
     model.Add(cost <= (len(pairs) + 1) * sum(incumbent.Value(v) for v in unplaced)
               + sum(incumbent.Value(v) for v in mismatches))
@@ -152,6 +337,7 @@ def refine_joint(
             teacher_indicators.append(indicator)
         teachers_by_section_period[(index, period)].append((teacher, indicator))
     by_request: dict[tuple[str, str, str], list[cp_model.IntVar]] = defaultdict(list)
+    by_student_course: dict[tuple[str, str], list[cp_model.IntVar]] = defaultdict(list)
     by_slot: dict[tuple[str, str, str], list[cp_model.IntVar]] = defaultdict(list)
     by_section: dict[int, list[cp_model.IntVar]] = defaultdict(list)
     linked: dict[tuple[str, int, str, str], cp_model.IntVar] = {}
@@ -170,12 +356,26 @@ def refine_joint(
         student, semester, course = key
         for index in courses.get((semester, course), ()):
             section = initial.sections[index]
+            frozen = (
+                selected_students is not None
+                and (student not in selected_students
+                     or (fairness_first and selected_courses is not None and (semester, course) not in selected_courses))
+            )
+            if frozen and student not in section.student_ids:
+                continue
+            if not grade_allowed(student_rows[student], offerings[section.offering_id]):
+                continue
+            frozen_variables = []
             for period, choices in options_by_section[index]:
                 variable = model.NewBoolVar(f"joint_enrollment_{len(entries)}")
+                frozen_variables.append(variable)
                 model.Add(variable <= sum(choices))
                 model.AddHint(variable, int(student in section.student_ids and period == section.period))
                 entries.append((variable, key, index))
                 by_request[key].append(variable)
+                if (not repeatable[course]
+                        and section.offering_id == representatives[(roots[section.offering_id], course)]):
+                    by_student_course[(student, course)].append(variable)
                 by_slot[(student, semester, period)].append(variable)
                 by_section[index].append(variable)
                 if section.offering_id in linked_ids:
@@ -188,12 +388,21 @@ def refine_joint(
                             model.AddHint(linked[link_key], int(link_key in initial_linked))
                             linked_teachers[slot].append(linked[link_key])
                         model.Add(variable <= linked[link_key]).OnlyEnforceIf(indicator)
-    for variables in (*by_request.values(), *by_slot.values()):
+            if frozen:
+                model.Add(sum(frozen_variables) == 1)
+    for variables in (*by_student_course.values(), *by_slot.values()):
         model.AddAtMostOne(variables)
+    core_fulfilled = []
+    for key, rank in requests.items():
+        if rank == 0 and by_request.get(key):
+            variable = model.NewBoolVar(f"joint_core_fulfilled_{len(core_fulfilled)}")
+            model.AddMaxEquality(variable, by_request[key])
+            model.AddHint(variable, int(key in initial_fulfilled))
+            core_fulfilled.append(variable)
     if not initial_report.evaluation.violations:
         for key in initial_fulfilled:
             if requests.get(key) == 0:
-                model.Add(sum(by_request.get(key, ())) == 1)
+                model.Add(sum(by_request.get(key, ())) >= 1)
     for index, variables in by_section.items():
         offering = offerings[initial.sections[index].offering_id]
         model.Add(sum(variables) <= capacities[require_text(offering, "room_type")])
@@ -213,7 +422,7 @@ def refine_joint(
             assigned = [v for key, variables in by_request.items()
                         if key[:2] == (student, semester) and (requests[key] == 0) == core for v in variables]
             model.Add(variable >= count - sum(assigned))
-            initial_count = sum(key in initial_fulfilled for key in requests
+            initial_count = sum(initial_counts[key] for key in requests
                                 if key[:2] == (student, semester) and (requests[key] == 0) == core)
             model.AddHint(variable, max(0, count - initial_count))
             deficits[core].append(variable)
@@ -327,23 +536,75 @@ def refine_joint(
             balanced = teacher_pct
         return balanced
 
-    objectives = (
-        ("core_requests", True, sum(v for v, key, _ in entries if requests[key] == 0)),
+    fairness_variables: list[cp_model.IntVar] = []
+    fairness_objectives = []
+    if fairness_first:
+        initial_earned, ideal = _annual_elective_totals(
+            {key: counts[1] for key, counts in requirements.items()}, weights, requests, initial_counts,
+        )
+        eligible = {student: value for student, value in ideal.items() if value > 0}
+        if eligible:
+            scale = max(eligible.values()) ** 2 + 1
+            scores = []
+            initial_scores = []
+            by_student: dict[str, list[tuple[cp_model.IntVar, int]]] = defaultdict(list)
+            for variable, key, _ in entries:
+                if requests[key] != 0:
+                    by_student[key[0]].append((variable, weights[requests[key]]))
+            for student, denominator in eligible.items():
+                terms = by_student[student]
+                bound = scale * sum(abs(weight) for _, weight in terms)
+                if bound >= 2**62:
+                    raise ValueError("Joint fairness score exceeds the supported optimization range")
+                score = model.NewIntVar(-bound, bound, f"joint_fair_score_{len(scores)}")
+                model.AddDivisionEquality(score, sum(variable * weight for variable, weight in terms) * scale,
+                                          denominator)
+                earned = initial_earned[student] * scale
+                initial_score = abs(earned) // denominator
+                if earned < 0:
+                    initial_score = -initial_score
+                model.AddHint(score, initial_score)
+                scores.append(score)
+                initial_scores.append(initial_score)
+            maximum_bound = max(scale * sum(abs(weight) for _, weight in by_student[student])
+                                for student in eligible)
+            minimum = model.NewIntVar(-maximum_bound, maximum_bound, "joint_fair_minimum")
+            model.AddMinEquality(minimum, scores)
+            threshold = min(initial_scores)
+            model.AddHint(minimum, threshold)
+            at_bottom = []
+            for score, initial_score in zip(scores, initial_scores, strict=True):
+                variable = model.NewBoolVar(f"joint_fair_bottom_{len(at_bottom)}")
+                model.Add(score <= threshold).OnlyEnforceIf(variable)
+                model.Add(score > threshold).OnlyEnforceIf(variable.Not())
+                model.AddHint(variable, int(initial_score <= threshold))
+                at_bottom.append(variable)
+            if maximum_bound * len(scores) >= 2**62:
+                raise ValueError("Joint fairness mean exceeds the supported optimization range")
+            fairness_variables.extend((*scores, minimum, *at_bottom))
+            fairness_objectives = [
+                ("minimum_student_elective", True, minimum),
+                ("students_at_previous_minimum", False, sum(at_bottom)),
+                ("mean_student_elective", True, sum(scores)),
+            ]
+    objectives = [
+        ("core_requests", True, sum(core_fulfilled)),
         ("core_shortfall", False, sum(deficits[True])),
+        *fairness_objectives,
         ("elective_shortfall", False, sum(deficits[False])),
+        *([("filled_student_periods", True, sum(variable for variable, _, _ in entries))] if fairness_first else []),
         ("balanced_satisfaction_basis_points", True, None),
-    )
+    ]
     solved: cp_model.CpSolver | None = None
     name = "UNKNOWN"
-    initial_enrollment_count = sum(len(section.student_ids) for section in initial.sections)
     initial_feasible = (
         not initial_report.evaluation.violations and initial.teacher_blocks is not None
-        and len(initial_fulfilled) == initial_enrollment_count and initial_fulfilled <= requests.keys()
+        and initial_fulfilled <= requests.keys()
     )
     initial_core = sum(key in initial_fulfilled for key, rank in requests.items() if rank == 0)
     initial_shortfalls = {
         core: sum(max(0, counts[0 if core else 1] - sum(
-            key in initial_fulfilled for key, rank in requests.items()
+            initial_counts[key] for key, rank in requests.items()
             if key[:2] == student_semester and (rank == 0) == core
         )) for student_semester, counts in requirements.items())
         for core in (True, False)
@@ -393,7 +654,8 @@ def refine_joint(
             model.AddHint(variable, solver.Value(variable))
         for variable, _, _ in entries:
             model.AddHint(variable, solver.Value(variable))
-        for variable in (*teacher_indicators, *linked.values(), *deficits[True], *deficits[False]):
+        for variable in (*teacher_indicators, *linked.values(), *core_fulfilled, *deficits[True], *deficits[False],
+                         *fairness_variables):
             model.AddHint(variable, solver.Value(variable))
     if solved is None:
         return None

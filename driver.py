@@ -28,6 +28,15 @@ if __name__ == "__main__":
     parser.add_argument("--feedback-seconds", type=float, default=30.0, help="Total feedback time budget.")
     parser.add_argument("--joint-seconds", type=float, default=30.0, help="Joint optimization budget; 0 disables.")
     parser.add_argument("--joint-courses", type=int, default=6, help="Neighborhood course count; 0 searches all.")
+    parser.add_argument("--joint-rounds", type=int, default=3, help="Maximum joint repair rounds.")
+    parser.add_argument("--joint-students", type=int, default=20, help="Target students per repair round.")
+    parser.add_argument(
+        "--joint-resource-courses", type=int, default=0,
+        help="Additional teacher/room-sharing course-semesters in fairness neighborhoods.",
+    )
+    parser.add_argument(
+        "--joint-balanced-only", action="store_true", help="Use the previous aggregate satisfaction policy.",
+    )
     parser.add_argument("--seed", type=int, default=0, help="Solver random seed.")
     parser.add_argument("--workers", type=int, default=8, help="Number of CP-SAT workers.")
     parser.add_argument("--output", type=Path, help="Write the complete solution to a new JSON file.")
@@ -50,6 +59,8 @@ if __name__ == "__main__":
             solve_config = SolveConfig(
                 args.master_seconds, args.student_seconds, args.seed, args.workers,
                 args.feedback_rounds, args.feedback_seconds, args.joint_seconds, args.joint_courses,
+                args.joint_rounds, args.joint_students, not args.joint_balanced_only,
+                args.joint_resource_courses,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -80,6 +91,7 @@ if __name__ == "__main__":
         for phase in result.phase_reports:
             print(f"{phase.name}: {phase.status}; objective: {phase.objective}; bound: {phase.bound}")
         print(f"Joint scope: {result.joint_scope}")
+        print(f"Joint attempts: {result.joint_attempts}; improvements: {result.joint_improvements}")
         for phase in result.joint_phases:
             print(f"Joint {phase.name}: {phase.status}; objective: {phase.objective}; bound: {phase.bound}")
         if result.used_joint:

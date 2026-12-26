@@ -9,9 +9,12 @@ from typing import Generic, TypeVar
 from timetabling.evaluation import (
     Evaluation,
     Violation,
+    _any_record_issues,
     _block_conflict,
     _EvaluationContext,
     _linked_student_violations,
+    _repeatability_violations,
+    _requirement_summary,
     evaluate,
 )
 from timetabling.input import TimetableInput, linked_offering_pairs, require_text
@@ -183,9 +186,9 @@ class TimetableState:
             previous = self._request_counts[key]
             self._request_counts[key] += 1 if add else -1
             weight = self._context.wish_points[self._context.requests[key]]
-            if add and previous == 0:
+            if add and (previous == 0 or self._context.repeatable[key[2]]):
                 self._points += weight
-            elif not add and previous == 1:
+            elif not add and (previous == 1 or self._context.repeatable[key[2]]):
                 self._points -= weight
             if not self._request_counts[key]:
                 del self._request_counts[key]
@@ -313,8 +316,13 @@ class TimetableState:
             + self._static
             + tuple(self._linked.values())
             + tuple(issue for issues in self._linked_students.values() for issue in issues)
+            + _repeatability_violations(self._context, self.sections)
         )
-        return Evaluation(violations, self._points, self._unchecked)
+        return Evaluation(
+            violations, self._points, self._unchecked,
+            _any_record_issues(self._context, self.solution),
+            _requirement_summary(self._context, self._request_counts),
+        )
 
     def move_section(self, section_id: str, *, period: str | None = None, room: str | None = None) -> _Undo:
         section = self._sections[section_id]
@@ -419,12 +427,15 @@ class TimetableState:
         ):
             raise ValueError("Target section must be placed")
         course = require_text(offering, "course")
+        if student in target.student_ids and target.section_id != excluding:
+            raise ValueError("Student is already enrolled in this section")
         for section in self.student_sections(student, target.semester):
             assigned_offering = self._context.offerings.get(section.offering_id)
             if (
                 section.section_id != excluding
                 and assigned_offering is not None
                 and require_text(assigned_offering, "course") == course
+                and not self._context.repeatable[course]
             ):
                 raise ValueError("Student is already enrolled in this course")
 

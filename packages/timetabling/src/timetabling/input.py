@@ -33,6 +33,31 @@ def require_integer(row: Row, column: str) -> int:
     return value
 
 
+def grade_allowed(student: Row, offering: Row) -> bool:
+    restricted = offering["same_grade_only"]
+    if not isinstance(restricted, bool):
+        raise TypeError("Expected boolean in 'same_grade_only'")
+    grade = offering["grade_level"]
+    if grade is None or grade == "":
+        return True
+    if not isinstance(grade, str):
+        raise TypeError("Expected text or None in 'grade_level'")
+    return not restricted or require_text(student, "grade_level").strip() == grade.strip()
+
+
+def course_repeatability(offerings: Mapping[int, Row]) -> dict[str, bool]:
+    result: dict[str, bool] = {}
+    for offering in offerings.values():
+        course = require_text(offering, "course")
+        repeatable = offering["is_repeatable"]
+        if not isinstance(repeatable, bool):
+            raise TypeError("Expected boolean in 'is_repeatable'")
+        if course in result and result[course] != repeatable:
+            raise ValueError(f"Course {course!r} has inconsistent repeatability")
+        result[course] = repeatable
+    return result
+
+
 def linked_offering_pairs(offerings: Mapping[int, Row]) -> tuple[tuple[int, int], ...]:
     by_course: dict[str, list[int]] = defaultdict(list)
     for offering_id, offering in offerings.items():

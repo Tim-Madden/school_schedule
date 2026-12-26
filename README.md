@@ -23,28 +23,45 @@ The master phase uses OR-Tools CP-SAT to place sections, linked offerings, and e
 It first minimizes unplaced sections and linked-offering mismatches, then uses remaining master time to reduce
 potential core-course clashes. It assigns optional Admin blocks wherever free. The student phase assigns
 requested courses subject to period and room-capacity limits, prioritizing the number of priority-0 core requests
-fulfilled, then minimum core/elective counts, then wish points. Core requests are highly prioritized rather than
-making it impossible to return an incomplete schedule. Required counts are treated as minimums; additional
-requested electives can be assigned. Empty periods remain `Any` for counselor review.
+fulfilled, then minimum core/elective counts, then wish points. These are separate optimization stages, with
+per-stage status and bounds. Each later stage preserves at least the best core-request count already found; the
+wish stage also preserves the best combined requirement shortfall. If a stage times out without proving optimality,
+later results and bounds are conditional on that incumbent and do not prove the overall priorities optimal.
+Core requests are highly prioritized rather than making it impossible to return an incomplete schedule. Required
+counts are treated as minimums; additional requested electives can be assigned. Empty periods remain `Any` for
+counselor review.
 
-When elective requirements remain unmet, the optional feedback phase uses aggregate course-period conflicts to
-try a revised master schedule and student assignment. Previously fulfilled core requests are protected, and only
+When core requests or student requirements remain unmet, the optional feedback phase uses aggregate course-period
+conflicts to try a revised master schedule and student assignment. It targets missing core requests first when
+their eligible sections have conflicts, then elective shortfalls when no such core conflicts are found. Linked
+core courses are considered across their semesters. Previously fulfilled core requests are protected, and only
 a strictly better checked result is retained. It cannot resolve every shortfall, such as a lack of capacity.
 `--feedback-rounds 0` disables this phase; `--feedback-seconds` is a shared budget for all feedback rounds.
 The reported feedback status and counts indicate why it stopped and whether a trial was retained.
 
 The joint phase models section placements and actual student assignments together. After placement, it
-prioritizes fulfilled core requests, core shortfalls, and elective shortfalls, in that order. It then maximizes
-an equal-weight sum of elective satisfaction and overall teacher satisfaction, using the same percentages as the
-report, truncated to hundredths of a percentage point. If there is no elective ideal, only teacher satisfaction
-is used. Existing fulfilled core requests are protected; linked student enrollments remain together. The previous
-solution is retained if a joint trial is not better under these priorities.
+prioritizes fulfilled core requests and core shortfalls. It then maximizes the lowest annual student elective
+satisfaction, minimizes the number at or below the previous minimum, and maximizes mean annual student
+satisfaction. It next minimizes elective shortfalls and `Any` periods and, as a final tie-breaker, maximizes an equal-weight sum of
+aggregate elective and overall teacher satisfaction, truncated to hundredths of a percentage point. Students
+without an elective ideal are excluded from the fairness objectives. Existing fulfilled core requests are
+protected; linked student enrollments remain together. A trial is retained only if it improves these priorities.
+`--joint-balanced-only` selects the previous aggregate-only policy for comparison.
 
-By default, the joint phase moves a neighborhood of six course-semesters selected from student conflicts and
-teacher preference opportunities; linked offerings are added as needed, so the actual count can be larger.
-Other section placements stay fixed while students may be reassigned. `--joint-courses 0` removes this
-neighborhood restriction, and `--joint-seconds 0` disables joint optimization. Unrestricted models can be much
-larger and may not find an improvement within the time budget.
+By default, the joint phase tries up to three student-centered neighborhoods within the shared `--joint-seconds`
+budget. Each targets up to 20 students with unmet requests or requirements and moves up to six course-semesters,
+including requested courses and their blockers. Linked offerings are added as needed, so the actual count can be
+larger. Other placements and other students' enrollments stay fixed. Rounds rotate through affected students and
+retain only an improving solution. Students enrolled in selected courses are also unlocked so they can be
+reassigned within the selected courses; their other enrollments stay fixed. `--joint-rounds`, `--joint-students`,
+and `--joint-courses` set the round, initial target-student, and course limits.
+In fairness mode, `--joint-resource-courses 10` additionally unlocks up to ten course-semesters sharing
+teachers or rooms with the selected courses, plus their linked partners. Their students are also unlocked.
+This optional larger neighborhood can improve fairness but takes longer and can worsen other metrics.
+`--joint-courses 0` runs one unrestricted joint solve, and `--joint-seconds 0` disables joint optimization.
+Unrestricted models can be much larger and may not find an improvement within the time budget.
+The selection prioritizes missing core requests and low annual elective satisfaction. Elective shortfalls,
+the number of `Any` periods, and teacher satisfaction can worsen when a higher-priority metric improves.
 
 The command reports objective values and bounds for the individual solver trials; unavailable values are shown as
 `None`. These numbers describe the stated model and objective, not necessarily the returned solution if a
@@ -53,12 +70,15 @@ their bounds are conditional on those values, the placement objective, protected
 neighborhood restriction. An `OPTIMAL` status therefore does not prove that the entire school schedule is
 globally optimal. The combined satisfaction objective is the sum of the two percentages in hundredths of a
 percentage point: for example, 17000 represents 85% + 85%.
+The fairness phase objectives use an instance-dependent integer scale; their raw values are not percentages.
+Minimum-score comparisons distinguish the represented individual ratios exactly; the mean objective uses the
+sum of scaled integer ratios and can differ slightly from the unrounded mean.
 
-The command reports checked violations, missing core requests, requirement shortfalls, unfilled periods, phase
+The command reports checked violations, missing core requests, requirement shortfalls, unfilled periods, Any record inconsistencies, phase
 statuses, satisfaction, and unchecked rules. Exit code 0 means the currently checked constraints and student
-requirements are met; 2 means the returned best-effort schedule is incomplete; 1 indicates an input or dependency
-error. This is not a certificate of full feasibility: grade restrictions, repeatability, and other listed
-`unchecked_rules` are not yet enforced. A timeout or incomplete result does not prove infeasibility.
+requirements are met and Any records are consistent; 2 means the returned best-effort schedule is incomplete;
+1 indicates an input or dependency error. This is not a certificate of full feasibility: the listed
+`unchecked_rules` still apply. A timeout or incomplete result does not prove infeasibility.
 `--output` is optional and writes a new JSON file, including the complete section assignments, student IDs,
 unmet requests, teacher blocks, metrics, and solver settings. It will not overwrite an existing file. Treat this
 file as sensitive student data and store it securely; do not commit it. The example uses the Git-ignored data folder.
@@ -76,6 +96,12 @@ assignment is returned instead; the better baseline is retained if the new resul
 group students with identical core requests, while student assignments use sparse eligible student-section pairs.
 Linked sections share an enrollment decision: a student must request every linked semester and is assigned to
 matching sections together, or to none of them.
+Students may enroll only in requested courses. A course restricts enrollment by grade only when
+`same_grade_only` is true and the course specifies a grade. A non-repeatable course may be taken once per year;
+a linked semester sequence counts as one enrollment. Requested repeatable courses can be taken in multiple
+sections, including in the same semester. Each such section earns its wish points and counts toward the
+corresponding requirement. Section minimums and maximums govern school-wide offerings, not per-student repeat caps.
+Unrequested fillers are not assigned automatically; counselors can address `Any` periods.
 With multiple workers, a fixed seed does not guarantee identical results. The Python API provides the same result:
 
 ```python
@@ -109,12 +135,17 @@ per teacher and semester and all Required blocks, then assigns each optional Adm
 is free. It assigns requested courses in priority order, records unmet wishes, and marks each unfilled student
 period as `Any` for counselor review. These are best-effort assignments, not an optimal schedule.
 
-`timetabling.evaluate(school, solution)` checks section counts, eligibility, workload, capacity, double-bookings,
-required teacher blocks, explicit planning assignments, room unavailability, and linked offerings. It totals fulfilled wish weights as
-`earned_points`. Linked offerings must have matching teacher-and-period assignments across semesters; rooms can
-differ. Sections meet every school day in their assigned period. The result lists violations and `unchecked_rules`:
-even when `confirmed_checks_passed` is true, the schedule is not yet certified feasible. Core/elective requirements
-and `Any` records are not yet checked.
+`timetabling.evaluate(school, solution)` checks section counts, teacher, room and student eligibility, course
+repeatability, workload, capacity, double-bookings, required teacher blocks, explicit planning assignments, room
+unavailability, and linked offerings. It totals fulfilled wish weights as `earned_points`. Linked offerings must
+have matching teacher-and-period assignments across semesters; rooms can differ. Sections meet every school day
+in their assigned period.
+
+The evaluator reports missing, duplicate, and extra `Any` records separately in `record_issues`; an accurately
+recorded unfilled period is not a hard violation. When student-semester requirements are available,
+`requirements` reports missing core requests and core/elective shortfalls. Shortfalls do not prevent returning an
+incomplete schedule. `confirmed_checks_passed` reflects hard violations only, not record issues or shortfalls;
+inspect all these fields and `unchecked_rules` before treating a schedule as complete.
 
 For trial changes, `TimetableState(school, result.solution)` keeps affected evaluations and student records
 up to date. For example:
@@ -181,6 +212,8 @@ choice descriptions, student count, percentage of all students, and average annu
 Only the six largest groups are shown separately; remaining groups are combined as Other. Students with no
 required annual electives remain in the population, but are excluded from the group averages, minimum, and
 population standard deviation. Those statistics are N/A when no students have an elective requirement.
+The standard deviation is displayed with a percent sign and measures the spread of students' satisfaction
+percentages, not a relative percentage change.
 
 Teacher course, room, and Planning/Admin percentages total earned points divided by their ideal opportunities.
 Required blocks receive 3/3 when honored and 0/3 when missing or conflicting; a selected course or room marked
@@ -193,6 +226,7 @@ objective.
 Core satisfaction is the share of priority-0 requests fulfilled. Elective satisfaction is earned elective wish
 weight divided by the sum of the highest-ranked elective weights for each student-semester's required elective
 count. It includes assigned requested electives beyond that count, so a percentage can exceed 100%; unusual
-weight orderings can also produce this result. A required elective count must have a positive ideal point total.
-The report includes the evaluator's violations and unchecked rules: a high percentage does not mean that a
-schedule is feasible or that core/elective counts have been enforced.
+weight orderings can also produce this result. Repeated sections of a requested repeatable elective each earn
+points and appear in the annual choice histogram; core satisfaction still counts distinct core requests.
+A required elective count must have a positive ideal point total. The report includes the evaluator's violations,
+Any record inconsistencies, and unchecked rules: a high percentage does not mean that a schedule is complete.

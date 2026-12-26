@@ -14,6 +14,9 @@ def school():
                 {
                     "offering_id": 1,
                     "course": "Math",
+                    "same_grade_only": False,
+                    "grade_level": None,
+                    "is_repeatable": False,
                     "room_type": "Class",
                     "semester": "Fall",
                     "sections_min": 1,
@@ -23,6 +26,9 @@ def school():
                 {
                     "offering_id": 2,
                     "course": "Math",
+                    "same_grade_only": False,
+                    "grade_level": None,
+                    "is_repeatable": False,
                     "room_type": "Class",
                     "semester": "Spring",
                     "sections_min": 0,
@@ -77,6 +83,19 @@ def linked_school(target="Math", reciprocal=True):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_nonrepeatable_linked_sequence_counts_as_one_enrollment(self):
+        data = linked_school()
+        sections = (
+            Section("F1", 1, "Fall", "T1", "R1", "P1", ("S1",)),
+            Section("S1", 2, "Spring", "T1", "R1", "P1", ("S1",)),
+            Section("F2", 1, "Fall", "T2", "R2", "P2"),
+            Section("S2", 2, "Spring", "T2", "R2", "P2"),
+        )
+        self.assertNotIn("nonrepeatable_course", {i.code for i in evaluate(data, Solution(sections)).violations})
+        repeated = sections[:2] + tuple(replace(section, student_ids=("S1",)) for section in sections[2:])
+        issue = next(i for i in evaluate(data, Solution(repeated)).violations if i.code == "nonrepeatable_course")
+        self.assertEqual(set(issue.section_ids), {"F1", "S1", "F2", "S2"})
+
     def test_passing_checks_do_not_claim_full_feasibility(self):
         solution = Solution((Section("A", 1, "Fall", "T1", "R1", "P1", ("S1",)),))
         result = evaluate(school(), solution)
@@ -95,7 +114,7 @@ class EvaluationTests(unittest.TestCase):
         result = evaluate(school(), solution)
         self.assertEqual(
             {issue.code for issue in result.violations},
-            {"capacity", "teacher_conflict", "room_conflict", "student_conflict"},
+            {"capacity", "teacher_conflict", "room_conflict", "student_conflict", "nonrepeatable_course"},
         )
         self.assertEqual(
             next(issue.section_ids for issue in result.violations if issue.code == "student_conflict"),
@@ -109,7 +128,9 @@ class EvaluationTests(unittest.TestCase):
                 Section("B", 2, "Spring", "T1", "R1", "P1", ("S1",)),
             )
         )
-        self.assertEqual(evaluate(school(), solution).violations, ())
+        data = school()
+        offerings = tuple({**row, "is_repeatable": True} for row in data.tables["course_offerings"])
+        self.assertEqual(evaluate(replace(data, tables={**data.tables, "course_offerings": offerings}), solution).violations, ())
 
     def test_required_block_and_any_day_room_unavailability(self):
         solution = Solution((Section("A", 1, "Fall", "T1", "R1", "P2"),))

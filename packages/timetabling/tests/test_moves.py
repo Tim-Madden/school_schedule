@@ -1,6 +1,7 @@
 import random
 import unittest
 from collections import Counter
+from dataclasses import replace
 
 from test_construct import small_school
 from test_evaluation import linked_school, school
@@ -14,6 +15,26 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(Counter(incremental.violations), Counter(full.violations))
         self.assertEqual(incremental.earned_points, full.earned_points)
         self.assertEqual(incremental.unchecked_rules, full.unchecked_rules)
+        self.assertEqual(Counter(incremental.record_issues), Counter(full.record_issues))
+        self.assertEqual(incremental.requirements, full.requirements)
+
+    def test_repeatable_assignment_scores_each_section_and_undoes(self):
+        data = school()
+        offerings = tuple({**row, "is_repeatable": True} for row in data.tables["course_offerings"])
+        data = replace(data, tables={**data.tables, "course_offerings": offerings})
+        initial = Solution((
+            Section("A", 1, "Fall", "T1", "R1", "P1", ("S1",)),
+            Section("B", 1, "Fall", "T2", "R2", "P2"),
+        ))
+        state = TimetableState(data, initial)
+        token = state.assign_student("S1", "B")
+        self.assertEqual(state.evaluation.earned_points, 24)
+        self.assert_matches_full(state, data)
+        with self.assertRaisesRegex(ValueError, "already enrolled"):
+            state.assign_student("S1", "B")
+        state.undo(token)
+        self.assertEqual(state.solution, initial)
+        self.assert_matches_full(state, data)
 
     def test_move_updates_conflicts_and_unfilled_and_undo_restores(self):
         data = small_school()

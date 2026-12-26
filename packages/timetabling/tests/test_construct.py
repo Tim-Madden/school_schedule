@@ -14,6 +14,9 @@ def small_school():
                 {
                     "offering_id": 1,
                     "course": "A",
+                    "same_grade_only": False,
+                    "grade_level": None,
+                    "is_repeatable": False,
                     "semester": "Fall",
                     "room_type": "Class",
                     "sections_min": 1,
@@ -24,6 +27,9 @@ def small_school():
                 {
                     "offering_id": 2,
                     "course": "B",
+                    "same_grade_only": False,
+                    "grade_level": None,
+                    "is_repeatable": False,
                     "semester": "Fall",
                     "room_type": "Class",
                     "sections_min": 1,

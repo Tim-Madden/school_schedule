@@ -10,7 +10,7 @@ def reporting_school():
     tables = dict(school.tables)
     tables["students"] += ({"student_id": "S3"},)
     tables["student_semester"] = tuple(
-        {"student_id": student, "semester": semester, "elective_count": count}
+        {"student_id": student, "semester": semester, "core_count": 0, "elective_count": count}
         for student, fall, spring in (("S1", 1, 1), ("S2", 1, 0), ("S3", 0, 0))
         for semester, count in (("Fall", fall), ("Spring", spring))
     )
@@ -83,6 +83,7 @@ class SatisfactionTests(unittest.TestCase):
         self.assertEqual(sum(group.population_percent for group in report.annual_choices), 100)
         self.assertEqual(report.annual_choices[0].choices, ())
         self.assertEqual(report.annual_choices[0].average_satisfaction_percent, 0)
+        self.assertIn("Student Elective Fairness (population standard deviation): 25.0%", report.to_text())
         self.assertIn("1st Choice", report.to_text())
         self.assertIn("Checked hard violations", report.to_text())
 
@@ -103,7 +104,8 @@ class SatisfactionTests(unittest.TestCase):
         tables = dict(school.tables)
         tables["students"] = students
         tables["student_semester"] = tuple(
-            {"student_id": student["student_id"], "semester": semester, "elective_count": int(semester == "Fall")}
+            {"student_id": student["student_id"], "semester": semester, "core_count": 0,
+             "elective_count": int(semester == "Fall")}
             for student in students for semester in ("Fall", "Spring")
         )
         tables["wishes"] = tuple(
@@ -140,6 +142,7 @@ class SatisfactionTests(unittest.TestCase):
         report = report_satisfaction(school, construct(school).solution)
         self.assertIsNone(report.elective.percent)
         self.assertIsNone(report.elective_standard_deviation)
+        self.assertIn("Student Elective Fairness (population standard deviation): N/A", report.to_text())
         self.assertIsNone(report.lowest_student_elective_percent)
         self.assertEqual(report.no_elective_requirement_students, 3)
         self.assertTrue(all(group.average_satisfaction_percent is None for group in report.annual_choices))

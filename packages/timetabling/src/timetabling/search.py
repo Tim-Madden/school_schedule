@@ -10,7 +10,7 @@ from time import monotonic
 from typing import Literal
 
 from timetabling.evaluation import Evaluation
-from timetabling.input import TimetableInput, require_integer, require_text
+from timetabling.input import TimetableInput, course_repeatability, require_integer, require_text
 from timetabling.models import Section, Solution
 from timetabling.moves import TimetableState, _Undo
 
@@ -69,6 +69,7 @@ class _SearchData:
     def __init__(self, school: TimetableInput, solution: Solution) -> None:
         tables = school.tables
         self.offerings = {require_integer(row, "offering_id"): row for row in tables["course_offerings"]}
+        self.repeatable = course_repeatability(self.offerings)
         self.periods = tuple(require_text(row, "period") for row in tables["periods"])
         self.rooms = tuple(require_text(row, "room") for row in tables["rooms"])
         self.teachers = {require_text(row, "teacher") for row in tables["teachers"]}
@@ -169,6 +170,9 @@ class _SearchData:
                     if item.offering_id in self.offerings
                     and require_text(self.offerings[item.offering_id], "course") == course
                 ]
+                if (same and self.repeatable[course] and student not in target.student_ids
+                        and all(item.period != target.period for item in enrolled)):
+                    return state.assign_student(student, target.section_id)
                 if len(same) == 1 and same[0].section_id != target.section_id:
                     if (
                         same[0].student_ids.count(student) == 1

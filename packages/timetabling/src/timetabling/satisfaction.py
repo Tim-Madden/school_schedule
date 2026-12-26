@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from statistics import mean, pstdev
 
 from timetabling.evaluation import Evaluation, evaluate
-from timetabling.input import TimetableInput, require_integer, require_text
+from timetabling.input import TimetableInput, course_repeatability, require_integer, require_text
 from timetabling.models import Solution
 
 
@@ -42,14 +44,13 @@ class SatisfactionReport:
     no_elective_requirement_students: int
     annual_choices: tuple[ChoiceGroup, ...]
     evaluation: Evaluation
+    mean_student_elective_percent: float | None = None
+    lowest_student_count: int = 0
 
     def to_text(self) -> str:
         def percent(value: float | None) -> str:
             return "N/A" if value is None else f"{value:.1f}%"
 
-        deviation = (
-            "N/A" if self.elective_standard_deviation is None else f"{self.elective_standard_deviation:.1f} points"
-        )
         rows = [
             f"Overall Satisfaction: {percent(self.overall.percent)}",
             f"Course Satisfaction: {percent(self.course.percent)}",
@@ -57,10 +58,13 @@ class SatisfactionReport:
             f"Plan / Admin Satisfaction: {percent(self.plan_admin.percent)}",
             f"Student Satisfaction (core): {percent(self.core.percent)}",
             f"Elective Course Satisfaction: {percent(self.elective.percent)}",
-            f"Student Elective Fairness (population standard deviation): {deviation}",
+            f"Mean Student Elective Satisfaction: {percent(self.mean_student_elective_percent)}",
+            f"Student Elective Fairness (population standard deviation): {percent(self.elective_standard_deviation)}",
             f"Lowest Student Elective Satisfaction: {percent(self.lowest_student_elective_percent)}",
+            f"Students at Lowest Elective Satisfaction: {self.lowest_student_count}",
             f"Students without required electives: {self.no_elective_requirement_students}",
             f"Checked hard violations: {len(self.evaluation.violations)}",
+            f"Any record inconsistencies: {len(self.evaluation.record_issues)}",
             f"Unchecked rules: {', '.join(self.evaluation.unchecked_rules)}",
             "Student Annual Elective Satisfaction:",
         ]
@@ -74,6 +78,26 @@ class SatisfactionReport:
                 f"({group.students} students; average {percent(group.average_satisfaction_percent)})"
             )
         return "\n".join(rows)
+
+
+def _annual_elective_totals(
+    requirements: Mapping[tuple[str, str], int],
+    weights: Mapping[int, int],
+    requests: Mapping[tuple[str, str, str], int],
+    fulfilled: Mapping[tuple[str, str, str], int],
+) -> tuple[Counter[str], Counter[str]]:
+    earned: Counter[str] = Counter()
+    ideal: Counter[str] = Counter()
+    ranks = sorted(rank for rank in weights if rank != 0)
+    for (student, _), count in requirements.items():
+        value = sum(weights[rank] for rank in ranks[:count])
+        if count and value <= 0:
+            raise ValueError("Required elective choices must have a positive ideal point total")
+        ideal[student] += value
+    for key, count in fulfilled.items():
+        if key in requests and (rank := requests[key]) != 0:
+            earned[key[0]] += weights[rank] * count
+    return earned, ideal
 
 
 def report_satisfaction(school: TimetableInput, solution: Solution) -> SatisfactionReport:
@@ -157,7 +181,8 @@ def report_satisfaction(school: TimetableInput, solution: Solution) -> Satisfact
         for row in tables["teacher_room_preferences"]
         if require_text(row, "preference_description").strip().casefold() == "required"
     }
-    fulfilled: set[tuple[str, str, str]] = set()
+    fulfilled: Counter[tuple[str, str, str]] = Counter()
+    repeatable = course_repeatability(offerings)
     teaching_slots: set[tuple[str, str, str]] = set()
     for section in solution.sections:
         course_ideal += course_max
@@ -181,11 +206,13 @@ def report_satisfaction(school: TimetableInput, solution: Solution) -> Satisfact
                 room_total += 3
             else:
                 room_total += room_scores.get(room_key, 0)
-            fulfilled.update(
-                (student, section.semester, course)
-                for student in section.student_ids
-                if student in student_set and (student, section.semester, course) in requests
-            )
+            for student in set(section.student_ids):
+                key = (student, section.semester, course)
+                if student in student_set and key in requests:
+                    if repeatable[course]:
+                        fulfilled[key] += 1
+                    else:
+                        fulfilled[key] = 1
 
     block_counts = Counter(
         (block.semester, block.teacher, block.period) for block in solution.teacher_blocks if block.period is not None
@@ -243,24 +270,21 @@ def report_satisfaction(school: TimetableInput, solution: Solution) -> Satisfact
             plan_earned += score
 
     core_keys = {key for key, rank in requests.items() if rank == 0}
-    core = Satisfaction(len(core_keys & fulfilled), len(core_keys))
-    earned_by_student: Counter[str] = Counter()
-    ideal_by_student: Counter[str] = Counter()
+    core = Satisfaction(len(core_keys & fulfilled.keys()), len(core_keys))
+    earned_by_student, ideal_by_student = _annual_elective_totals(
+        requirements, {rank: value[0] for rank, value in wishes.items()}, requests, fulfilled,
+    )
     choices_by_student: dict[str, list[int]] = defaultdict(list)
-    for (student, _), count in requirements.items():
-        ideal = sum(wishes[rank][0] for rank in elective_ranks[:count])
-        if count and ideal <= 0:
-            raise ValueError("Required elective choices must have a positive ideal point total")
-        ideal_by_student[student] += ideal
-    for key in fulfilled:
+    for key, count in fulfilled.items():
         rank = requests[key]
         if rank != 0:
-            earned_by_student[key[0]] += wishes[rank][0]
-            choices_by_student[key[0]].append(rank)
-    ratios = {
-        student: 100 * earned_by_student[student] / ideal_by_student[student]
+            choices_by_student[key[0]].extend([rank] * count)
+    exact_ratios = {
+        student: Fraction(earned_by_student[student], ideal_by_student[student])
         for student in students if ideal_by_student[student] > 0
     }
+    ratios = {student: 100 * float(ratio) for student, ratio in exact_ratios.items()}
+    lowest_ratio = min(exact_ratios.values()) if exact_ratios else None
     groups: dict[tuple[int, ...], list[str]] = defaultdict(list)
     for student in students:
         groups[tuple(sorted(choices_by_student[student]))].append(student)
@@ -286,4 +310,6 @@ def report_satisfaction(school: TimetableInput, solution: Solution) -> Satisfact
         course, room, plan_admin, core, elective,
         pstdev(ratios.values()) if ratios else None, min(ratios.values()) if ratios else None,
         len(students) - len(ratios), tuple(histogram), evaluation,
+        mean(ratios.values()) if ratios else None,
+        sum(ratio == lowest_ratio for ratio in exact_ratios.values()),
     )

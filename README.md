@@ -11,7 +11,7 @@ pip install -e packages/schedule_validator --no-deps
 pip install -e packages/timetabling
 ```
 
-Run `python driver.py` to read and validate the demo workbook.
+Set the school and `RAW_WORKBOOK` in `config.py`, then run `python driver.py` to read and validate that workbook.
 
 Run a two-phase solve with:
 
@@ -31,7 +31,9 @@ later results and bounds are conditional on that incumbent and do not prove the 
 Core requests are highly prioritized rather than making it impossible to return an incomplete schedule. Required
 counts are treated as minimums; additional electives can be assigned. An unrequested elective uses the positive
 weight from the `Any` row of the Wishes lookup as its optimization incentive. It fills a class slot but earns
-zero elective satisfaction points. A zero or negative `Any` weight disables automatic placeholder assignments.
+zero elective satisfaction points. A requested linked elective instead earns its choice points in each linked
+semester, including when its continuation is not explicitly requested. If both semesters have different choice
+ranks, the higher-ranked choice applies to both. A zero or negative `Any` weight disables automatic placeholder assignments.
 Remaining empty periods are recorded separately as `Any` for counselor review.
 
 When core requests or student requirements remain unmet, the optional feedback phase uses aggregate course-period
@@ -235,11 +237,22 @@ print(report.to_text())
 
 The report also exposes structured values, including `annual_choices` for a UI. Each group lists its sorted annual
 choice descriptions, student count, percentage of all students, and average annual elective satisfaction.
-Only the six largest groups are shown separately; remaining groups are combined as Other. Like the older solver,
-students with no elective ideal receive a zero annual score and remain in the group averages, minimum, and
-population standard deviation.
-The standard deviation is displayed with a percent sign and measures the spread of students' satisfaction
-percentages, not a relative percentage change.
+Only the six largest groups are shown separately; remaining groups are combined as Other. The text table sorts
+all displayed groups, including Other, by average satisfaction from highest to lowest; unavailable averages
+appear last. Like the older solver,
+students with no elective ideal receive a zero annual score and remain in the group averages and statistics.
+`Quality` is the mean student elective score, `Fairness` is the lowest student score, and `80% Spread` shows
+the 10th and 90th percentiles of student scores using linear interpolation, with the 50th percentile (median)
+between the arrows. Set
+`ELECTIVE_SPREAD_COVERAGE_PERCENT` in `config.py` to a number greater than 0 and at most 100 to change the
+central coverage for command-line reports; the label, range endpoints, and 50th Percentile (median) round to the nearest whole
+percent, with halves rounded away from zero. The structured report retains their unrounded values. For example, 50
+selects the 25th and 75th percentiles. The range is centered on the median in percentile
+rank, not necessarily around the numerical mean or median, and does not assume a normal distribution.
+With tied scores, the displayed range can include more than the chosen percentage of students.
+Python callers can set `spread_coverage_percent` on `report_satisfaction`; it defaults to 80.
+The structured report also retains the aggregate
+elective score and population standard deviation, which are not displayed in the text summary.
 
 Teacher course, room, and Planning/Admin percentages total earned points divided by their ideal opportunities.
 Required blocks receive 3/3 when honored and 0/3 when missing or conflicting; a selected course or room marked
@@ -251,7 +264,10 @@ objective.
 
 Core satisfaction is the share of priority-0 requests fulfilled. As in the older solver, each semester's elective
 ideal sums the highest elective weights for the larger of the number of assigned electives and the number of
-elective requests. The request count alone is capped at seven minus that semester's core requests. The annual score divides earned requested
+elective requests. Linked continuations count as elective requests in each semester. When linked choices produce
+duplicate ranks in a semester, the ideal includes those additional ranked weights to avoid inflating the score.
+The request count alone is capped at seven minus that semester's core requests. Priority-0 requests do not count as
+electives. The annual score divides earned requested
 elective points by the sum of semester ideals. Placeholder classes add to the assigned count but earn no points.
 Repeated sections of a requested repeatable elective each earn
 points and appear in the annual choice histogram; core satisfaction still counts distinct core requests.

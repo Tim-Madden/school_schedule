@@ -90,7 +90,7 @@ def elective_targets(
     elective: dict[tuple[str, str], int] = defaultdict(int)
     for (student, semester, course), rank in requests.items():
         key = (student, semester)
-        if core_types[(semester, course)]:
+        if rank == 0 or core_types[(semester, course)]:
             core[key] += 1
         elif rank != 0:
             elective[key] += 1
@@ -120,6 +120,46 @@ def linked_offering_pairs(offerings: Mapping[int, Row]) -> tuple[tuple[int, int]
             raise ValueError(f"No offering for linked course {linked_course!r} in another semester")
         pairs.update((min(offering_id, other_id), max(offering_id, other_id)) for other_id in matches)
     return tuple(sorted(pairs))
+
+
+def linked_elective_requests(
+    offerings: Mapping[int, Row],
+    core_types: Mapping[tuple[str, str], bool],
+    requests: Mapping[tuple[str, str, str], int],
+) -> dict[tuple[str, str, str], int]:
+    """Apply the best requested elective rank to each linked semester."""
+    neighbors: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
+    for left, right in linked_offering_pairs(offerings):
+        a = (require_text(offerings[left], "semester"), require_text(offerings[left], "course"))
+        b = (require_text(offerings[right], "semester"), require_text(offerings[right], "course"))
+        if not core_types[a] and not core_types[b]:
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+    components: dict[tuple[str, str], frozenset[tuple[str, str]]] = {}
+    for node in neighbors:
+        if node in components:
+            continue
+        members = {node}
+        pending = [node]
+        while pending:
+            for neighbor in neighbors[pending.pop()] - members:
+                members.add(neighbor)
+                pending.append(neighbor)
+        component = frozenset(members)
+        components.update((member, component) for member in members)
+    best: dict[tuple[str, frozenset[tuple[str, str]]], int] = {}
+    for (student, semester, course), rank in requests.items():
+        component = components.get((semester, course))
+        if rank != 0 and component is not None:
+            key = (student, component)
+            best[key] = min(rank, best.get(key, rank))
+    result = dict(requests)
+    for (student, component), rank in best.items():
+        for semester, course in component:
+            key = (student, semester, course)
+            if result.get(key) != 0:
+                result[key] = rank
+    return result
 
 
 @dataclass(frozen=True)

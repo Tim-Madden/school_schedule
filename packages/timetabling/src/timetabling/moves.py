@@ -188,7 +188,7 @@ class TimetableState:
         for key in self._scored_requests(section):
             previous = self._request_counts[key]
             self._request_counts[key] += 1 if add else -1
-            weight = self._context.wish_points[self._context.requests.get(key, self._context.any_priority)]
+            weight = self._context.wish_points[self._context.scored_ranks.get(key, self._context.any_priority)]
             if add and (previous == 0 or self._context.repeatable[key[2]]):
                 self._points += weight
             elif not add and (previous == 1 or self._context.repeatable[key[2]]):

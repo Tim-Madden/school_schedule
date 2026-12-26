@@ -17,6 +17,7 @@ from timetabling.input import (
     course_repeatability,
     grade_allowed,
     linked_offering_pairs,
+    linked_elective_requests,
     placeholder_wish,
     require_integer,
     require_text,
@@ -556,7 +557,7 @@ def _students(
     }
     core_types = course_core_types(tables)
     any_rank, any_weight = placeholder_wish(tables["wishes"])
-    candidate_ranks = dict(requests)
+    candidate_ranks = linked_elective_requests(offerings, core_types, requests)
     if any_weight > 0:
         for student in students:
             for (semester, course), is_core in core_types.items():
@@ -872,11 +873,15 @@ def _core_bottlenecks(school: TimetableInput, solution: Solution) -> Counter[tup
 def _elective_bottlenecks(school: TimetableInput, solution: Solution) -> Counter[tuple[str, str, str]]:
     offerings = {require_integer(row, "offering_id"): row for row in school.tables["course_offerings"]}
     repeatable = course_repeatability(offerings)
+    original_requests = {
+        (require_text(row, "student_id"), require_text(row, "semester"), require_text(row, "course")):
+        require_integer(row, "wish_priority")
+        for row in school.tables["student_wishes"]
+    }
+    effective_requests = linked_elective_requests(offerings, course_core_types(school.tables), original_requests)
     requests: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(list)
-    for row in school.tables["student_wishes"]:
-        requests[(require_text(row, "student_id"), require_text(row, "semester"))].append(
-            (require_text(row, "course"), require_integer(row, "wish_priority"))
-        )
+    for (student, semester, course), rank in effective_requests.items():
+        requests[(student, semester)].append((course, rank))
     sections_by_course: dict[tuple[str, str], list[Section]] = defaultdict(list)
     assigned: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
     for section in solution.sections:

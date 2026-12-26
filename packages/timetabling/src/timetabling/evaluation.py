@@ -10,6 +10,7 @@ from timetabling.input import (
     course_core_types,
     course_repeatability,
     grade_allowed,
+    linked_elective_requests,
     linked_offering_pairs,
     placeholder_wish,
 )
@@ -109,6 +110,7 @@ class _EvaluationContext:
             (_str(row, "student_id"), _str(row, "semester"), _str(row, "course")): _int(row, "wish_priority")
             for row in tables["student_wishes"]
         }
+        self.scored_ranks = linked_elective_requests(self.offerings, self.core_types, self.requests)
         self.requirements: dict[tuple[str, str], tuple[int, int]] | None = None
         if "student_semester" in tables:
             rows = tables["student_semester"]
@@ -412,7 +414,8 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
     if not aggregate:
         return Evaluation(
             tuple(issues),
-            sum(wish_points[requests.get(key, context.any_priority)] * count for key, count in scored_requests.items()),
+            sum(wish_points[context.scored_ranks.get(key, context.any_priority)] * count
+                for key, count in scored_requests.items()),
         )
 
     if solution.teacher_blocks is not None:
@@ -475,7 +478,8 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
         unchecked = (*unchecked[:-1], "Teacher non-required period preferences")
     return Evaluation(
         tuple(issues),
-        sum(wish_points[requests.get(key, context.any_priority)] * count for key, count in scored_requests.items()),
+        sum(wish_points[context.scored_ranks.get(key, context.any_priority)] * count
+            for key, count in scored_requests.items()),
         unchecked,
         _any_record_issues(context, solution), _requirement_summary(context, scored_requests),
     )

@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 
 from test_construct import small_school
-from timetabling import Section, Solution, TeacherBlock, construct, report_satisfaction
+from timetabling import ChoiceGroup, Section, Solution, TeacherBlock, TimetableState, construct, report_satisfaction
 
 
 def reporting_school():
@@ -40,6 +40,52 @@ def reporting_school():
 
 
 class SatisfactionTests(unittest.TestCase):
+    def test_linked_choices_count_in_both_semesters_and_expand_duplicate_rank_ideal(self):
+        school = reporting_school()
+        elective = school.tables["course_offerings"][1]
+        fall = {**elective, "link_across_semesters": "B"}
+        spring = {**fall, "offering_id": 3, "semester": "Spring"}
+        other = {**elective, "offering_id": 4, "course": "C", "semester": "Spring"}
+        required = {**elective, "offering_id": 5, "course": "D"}
+        base_requests = (
+            {"student_id": "S1", "semester": "Fall", "course": "B", "wish_priority": 1},
+            {"student_id": "S1", "semester": "Spring", "course": "C", "wish_priority": 1},
+            {"student_id": "S1", "semester": "Fall", "course": "D", "wish_priority": 0},
+        )
+        solution = Solution(
+            (
+                Section("B-fall", 2, "Fall", "T2", "R2", "P2", ("S1",)),
+                Section("B-spring", 3, "Spring", "T2", "R2", "P2", ("S1",)),
+                Section("C", 4, "Spring", "T1", "R1", "P1", ("S1",)),
+                Section("D", 5, "Fall", "T1", "R1", "P1", ("S1",)),
+            ),
+            teacher_blocks=tuple(
+                TeacherBlock(teacher, semester, "P7", "Planning")
+                for teacher in ("T1", "T2") for semester in ("Fall", "Spring")
+            ),
+        )
+        for explicit_partner in (False, True):
+            with self.subTest(explicit_partner=explicit_partner):
+                requests = base_requests + ((
+                    {"student_id": "S1", "semester": "Spring", "course": "B", "wish_priority": 2},
+                ) if explicit_partner else ())
+                data = replace(school, tables={
+                    **school.tables,
+                    "students": ({"student_id": "S1"},),
+                    "student_semester": (
+                        {"student_id": "S1", "semester": "Fall", "core_count": 1, "elective_count": 1},
+                        {"student_id": "S1", "semester": "Spring", "core_count": 0, "elective_count": 2},
+                    ),
+                    "student_wishes": requests,
+                    "course_offerings": (fall, spring, other, required),
+                })
+                report = report_satisfaction(data, solution)
+                self.assertEqual((report.core.earned, report.core.ideal), (1, 1))
+                self.assertEqual((report.elective.earned, report.elective.ideal), (9, 9))
+                self.assertEqual(report.annual_choices[0].choices, ("1st Choice",) * 3)
+                self.assertEqual(report.evaluation.earned_points, 21)
+                self.assertEqual(TimetableState(data, solution).evaluation.earned_points, 21)
+
     def test_placeholder_counts_in_old_style_denominator_but_earns_no_satisfaction(self):
         school = reporting_school()
         elective = school.tables["course_offerings"][1]
@@ -124,7 +170,21 @@ class SatisfactionTests(unittest.TestCase):
         self.assertEqual(sum(group.population_percent for group in report.annual_choices), 100)
         self.assertEqual(report.annual_choices[0].choices, ())
         self.assertEqual(report.annual_choices[0].average_satisfaction_percent, 0)
-        self.assertIn("Student Elective Fairness (population standard deviation): 47.1%", report.to_text())
+        self.assertIn("Quality: 33.3%", report.to_text())
+        self.assertIn("Fairness: 0.0%", report.to_text())
+        self.assertEqual(report.median_student_elective_percent, 0)
+        self.assertIn("80% Spread: 0% --> 0% <-- 80%", report.to_text())
+        rounded = replace(report, elective_spread_lower=61.4, elective_spread_upper=81.8)
+        self.assertIn("80% Spread: 61% --> 0% <-- 82%", rounded.to_text())
+        negative = replace(report, elective_spread_lower=-2.5, elective_spread_upper=-0.1)
+        self.assertIn("80% Spread: -3% --> 0% <-- 0%", negative.to_text())
+        narrower = report_satisfaction(school, solution, spread_coverage_percent=50)
+        self.assertIn("50% Spread: 0% --> 0% <-- 50%", narrower.to_text())
+        full = report_satisfaction(school, solution, spread_coverage_percent=100)
+        self.assertIn("100% Spread: 0% --> 0% <-- 100%", full.to_text())
+        fractional = report_satisfaction(school, solution, spread_coverage_percent=80.5)
+        self.assertIn("81% Spread: 0% --> 0% <-- 81%", fractional.to_text())
+        self.assertNotIn("Elective Course Satisfaction:", report.to_text())
         self.assertIn("1st Choice", report.to_text())
         self.assertIn("Checked hard violations", report.to_text())
 
@@ -175,6 +235,29 @@ class SatisfactionTests(unittest.TestCase):
         self.assertEqual(report.annual_choices[-1].students, 2)
         self.assertEqual(report.annual_choices[-1].population_percent, 25)
         self.assertAlmostEqual(report.annual_choices[-1].average_satisfaction_percent, 100 * 6.5 / 12)
+        self.assertAlmostEqual(report.median_student_elective_percent, 100 * 8.5 / 12)
+        self.assertIn("--> 71% <--", report.to_text())
+        lines = report.to_text().splitlines()
+        histogram_lines = []
+        for group in report.annual_choices:
+            label = ", ".join(group.choices) if group.choices is not None else "Other"
+            if not label:
+                label = "No electives received"
+            histogram_lines.append(next(line for line in lines if line.endswith("  " + label)))
+        self.assertEqual(len({line.index("#") for line in histogram_lines}), 1)
+        self.assertEqual(len({line.rindex("  ") for line in histogram_lines}), 1)
+        labels = ["Choice 1", "Choice 2", "Choice 3", "Choice 4", "Choice 5", "Other", "No electives received"]
+        positions = [next(index for index, line in enumerate(lines) if line.endswith("  " + label)) for label in labels]
+        self.assertEqual(positions, sorted(positions))
+
+        with_missing_average = replace(report, annual_choices=(
+            ChoiceGroup(("Missing",), 1, 25, None),
+            ChoiceGroup(("Negative",), 1, 25, -5),
+            ChoiceGroup(("Zero",), 1, 25, 0),
+        ))
+        text = with_missing_average.to_text()
+        self.assertLess(text.index("  Zero"), text.index("  Negative"))
+        self.assertLess(text.index("  Negative"), text.index("  Missing"))
 
     def test_students_without_electives_have_zero_fairness_scores(self):
         school = reporting_school()
@@ -186,10 +269,40 @@ class SatisfactionTests(unittest.TestCase):
         report = report_satisfaction(school, construct(school).solution)
         self.assertIsNone(report.elective.percent)
         self.assertEqual(report.elective_standard_deviation, 0)
-        self.assertIn("Student Elective Fairness (population standard deviation): 0.0%", report.to_text())
+        self.assertIn("80% Spread: 0% --> 0% <-- 0%", report.to_text())
         self.assertEqual(report.lowest_student_elective_percent, 0)
         self.assertEqual(report.no_elective_requirement_students, 3)
         self.assertTrue(all(group.average_satisfaction_percent == 0 for group in report.annual_choices))
+
+    def test_spread_for_empty_and_single_student_populations(self):
+        school = reporting_school()
+        empty = replace(school, tables={
+            **school.tables, "students": (), "student_semester": (), "student_wishes": (),
+        })
+        report = report_satisfaction(empty, Solution(teacher_blocks=()))
+        self.assertIn("80% Spread: N/A --> N/A <-- N/A", report.to_text())
+        self.assertIsNone(report.elective_spread_lower)
+        self.assertIsNone(report.elective_spread_upper)
+
+        one = replace(school, tables={
+            **school.tables,
+            "students": ({"student_id": "S1"},),
+            "student_semester": tuple(row for row in school.tables["student_semester"] if row["student_id"] == "S1"),
+            "student_wishes": tuple(row for row in school.tables["student_wishes"] if row["student_id"] == "S1"),
+        })
+        report = report_satisfaction(one, construct(one).solution)
+        self.assertEqual(report.elective_spread_lower, report.mean_student_elective_percent)
+        self.assertEqual(report.elective_spread_upper, report.mean_student_elective_percent)
+        self.assertEqual(report.median_student_elective_percent, report.mean_student_elective_percent)
+
+    def test_invalid_spread_coverage_is_rejected(self):
+        school = reporting_school()
+        solution = construct(school).solution
+        for value in (0, -1, 101, float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "spread coverage"):
+                report_satisfaction(school, solution, spread_coverage_percent=value)
+        with self.assertRaisesRegex(TypeError, "spread coverage"):
+            report_satisfaction(school, solution, spread_coverage_percent=True)
 
     def test_histogram_combines_and_sorts_choices_across_semesters(self):
         school = reporting_school()

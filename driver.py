@@ -6,8 +6,7 @@ def test_input_model(workbook_bytes=None):
 
     import config
 
-    workbook = config.RAW_SCHOOL_DIR / "Demo One Year.xlsx"
-    return validate_workbook(workbook.read_bytes() if workbook_bytes is None else workbook_bytes)
+    return validate_workbook(config.RAW_WORKBOOK.read_bytes() if workbook_bytes is None else workbook_bytes)
 
 
 if __name__ == "__main__":
@@ -20,7 +19,7 @@ if __name__ == "__main__":
 
     import config
 
-    parser = argparse.ArgumentParser(description="Validate or solve the demo school workbook.")
+    parser = argparse.ArgumentParser(description="Validate or solve the configured school workbook.")
     parser.add_argument("--solve", action="store_true", help="Run the scheduler.")
     parser.add_argument("--master-seconds", type=float, default=60.0, help="Master-schedule time budget.")
     parser.add_argument("--student-seconds", type=float, default=30.0, help="Student-assignment time budget.")
@@ -42,7 +41,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, help="Write the complete solution to a new JSON file.")
     args = parser.parse_args()
     config.setup_logging(config.PROGRESS)  # logging.DEBUG
-    workbook_path = config.RAW_SCHOOL_DIR / "Demo One Year.xlsx"
+    workbook_path = config.RAW_WORKBOOK
     workbook_bytes = workbook_path.read_bytes()
     report = test_input_model(workbook_bytes)
     if hasattr(sys.stdout, "reconfigure"):
@@ -57,6 +56,7 @@ if __name__ == "__main__":
             raise SystemExit(1)
         from timetabling import SolveConfig, from_report, report_satisfaction, solve
         from timetabling.archive import archive_run
+        from timetabling.satisfaction import validate_spread_coverage
 
         try:
             solve_config = SolveConfig(
@@ -65,7 +65,8 @@ if __name__ == "__main__":
                 args.joint_rounds, args.joint_students, not args.joint_balanced_only,
                 args.joint_resource_courses,
             )
-        except ValueError as exc:
+            spread_coverage = validate_spread_coverage(config.ELECTIVE_SPREAD_COVERAGE_PERCENT)
+        except (TypeError, ValueError) as exc:
             parser.error(str(exc))
         school = from_report(report)
         try:
@@ -75,7 +76,7 @@ if __name__ == "__main__":
                 raise
             print(r"OR-Tools is missing; run: python -m pip install -e packages\timetabling", file=sys.stderr)
             raise SystemExit(1) from exc
-        summary = report_satisfaction(school, result.solution)
+        summary = report_satisfaction(school, result.solution, spread_coverage_percent=spread_coverage)
         try:
             archive = archive_run(
                 config.DATA_DIR / "runs", school, result, summary, solve_config,

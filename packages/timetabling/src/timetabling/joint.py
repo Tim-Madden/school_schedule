@@ -13,6 +13,7 @@ from timetabling.input import (
     elective_targets,
     grade_allowed,
     linked_offering_pairs,
+    linked_elective_requests,
     placeholder_wish,
     require_integer,
     require_text,
@@ -115,6 +116,7 @@ def select_student_neighborhood(
         for (student, semester), wishes in requests.items() for course, rank in wishes
     }
     core_types = course_core_types(tables)
+    request_ranks = linked_elective_requests(offerings, core_types, request_ranks)
     components = linked_section_components(offerings, initial.sections)
     sections_by_id = {section.section_id: section for section in initial.sections}
 
@@ -264,7 +266,7 @@ def refine_joint(
 ) -> tuple[cp_model.CpSolver, str, dict[int, list[str]]] | None:
     from ortools.sat.python import cp_model
 
-    from timetabling.satisfaction import _annual_elective_totals, report_satisfaction
+    from timetabling.satisfaction import _annual_elective_totals, _elective_ideal_weights, report_satisfaction
     from timetabling.solve import OptimizationPhase, _solver
 
     deadline = monotonic() + seconds
@@ -333,7 +335,8 @@ def refine_joint(
             section_options[(index, period)].append(variable)
             if section.offering_id in linked_ids:
                 teacher_options[(index, teacher, period)].append(variable)
-    candidate_ranks = dict(requests)
+    elective_requests = linked_elective_requests(offerings, core_types, requests)
+    candidate_ranks = dict(elective_requests)
     for student, semester, course in sorted(initial_fulfilled):
         if student in student_rows and (semester, course) in core_types and not core_types[(semester, course)]:
             candidate_ranks.setdefault((student, semester, course), any_rank)
@@ -448,21 +451,30 @@ def refine_joint(
             model.AddHint(variable, max(0, count - initial_count))
             deficits[core].append(variable)
 
-    targets = elective_targets(requests, core_types)
-    initial_earned, initial_ideal = _annual_elective_totals(targets, weights, requests, initial_counts, core_types)
+    targets = elective_targets(elective_requests, core_types)
+    initial_earned, initial_ideal = _annual_elective_totals(
+        targets, weights, elective_requests, initial_counts, core_types
+    )
     elective_entries: dict[tuple[str, str], list[cp_model.IntVar]] = defaultdict(list)
     earned_entries: dict[str, list[tuple[cp_model.IntVar, int]]] = defaultdict(list)
     for variable, key, _ in entries:
-        if not core_types[(key[1], key[2])]:
+        if not core_types[(key[1], key[2])] and elective_requests.get(key) != 0:
             elective_entries[key[:2]].append(variable)
-            if key in requests and requests[key] != 0:
-                earned_entries[key[0]].append((variable, weights[requests[key]]))
+            if key in elective_requests:
+                earned_entries[key[0]].append((variable, weights[elective_requests[key]]))
     max_count = max([len(tables["periods"]), *targets.values()], default=0)
     ranked_weights = sorted((weight for rank, weight in weights.items() if rank != 0), reverse=True)
-    ideals = [sum(ranked_weights[:count]) for count in range(max_count + 1)]
-    if any(value < 0 for value in ideals):
+    per_semester_weights = _elective_ideal_weights(weights, elective_requests, core_types)
+    ideal_options = {
+        key: [sum(ranks[:count]) for count in range(max_count + 1)]
+        for key, ranks in per_semester_weights.items()
+    }
+    default_ideals = [sum(ranked_weights[:count]) for count in range(max_count + 1)]
+    if any(value < 0 for options in (default_ideals, *ideal_options.values()) for value in options):
         raise ValueError("Joint elective ideal weights must be nonnegative")
-    max_semester_ideal = max(ideals, default=0)
+    max_semester_ideal = max(
+        (value for options in (default_ideals, *ideal_options.values()) for value in options), default=0
+    )
     max_annual_ideal = max_semester_ideal * len(tables["semesters"])
     annual_ideals: dict[str, cp_model.IntVar] = {}
     for student in student_rows:
@@ -475,7 +487,7 @@ def refine_joint(
             count = model.NewIntVar(0, max_count, f"joint_elective_count_{len(parts)}_{student}")
             model.AddMaxEquality(count, [sum(variables), target])
             ideal = model.NewIntVar(0, max_semester_ideal, f"joint_elective_ideal_{len(parts)}_{student}")
-            model.AddElement(count, ideals, ideal)
+            model.AddElement(count, ideal_options.get(key, default_ideals), ideal)
             parts.append(ideal)
         total = model.NewIntVar(0, max_annual_ideal, f"joint_annual_ideal_{student}")
         model.Add(total == sum(parts))

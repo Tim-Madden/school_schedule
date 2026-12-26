@@ -1,16 +1,12 @@
 # config.py
 
 # standard library imports
-import io
 import logging
 import os
 import sys
-from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 # third-party imports
-import pandas as pd
 
 # ===================================
 # Global File Paths and Variables
@@ -19,11 +15,16 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 CACHE_DIR = BASE_DIR / "data" / "cache"
 
-SCHOOL_ID = "Demo Middle School"
+# SCHOOL_ID = "Demo Middle School"
+# SCHOOL_YEAR = "2027-2028"
+# RAW_SCHOOL_DIR = DATA_DIR / "raw" / "demo_one_year"
+# RAW_WORKBOOK = RAW_SCHOOL_DIR / "Demo One Year.xlsx"
+
+SCHOOL_ID = "Test_HS_500"
 SCHOOL_YEAR = "2027-2028"
-RAW_SCHOOL_DIR = DATA_DIR / "raw" / "demo_one_year"
-
-
+RAW_SCHOOL_DIR = DATA_DIR / "raw" / "Test_HS_500"
+RAW_WORKBOOK = RAW_SCHOOL_DIR / f"{SCHOOL_ID}.xlsx"
+ELECTIVE_SPREAD_COVERAGE_PERCENT = 80
 
 # ===================================
 # Logging Setup

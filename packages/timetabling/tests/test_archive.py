@@ -27,6 +27,7 @@ class ArchiveTests(unittest.TestCase):
         )
 
     def test_round_trip_and_group_reuse(self):
+        self.summary = report_satisfaction(self.school, self.result.solution, spread_coverage_percent=50)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             first = self.save(root)
@@ -50,8 +51,12 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual(sectioning["unmet_requests"][0]["student_id"], "S2")
             summary = json.loads((first / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["elective"]["percent"], self.summary.elective.percent)
+            self.assertEqual(summary["elective_spread_lower"], self.summary.elective_spread_lower)
+            self.assertEqual(summary["elective_spread_upper"], self.summary.elective_spread_upper)
+            self.assertEqual(summary["elective_spread_coverage_percent"], 50)
+            self.assertEqual(summary["median_student_elective_percent"], self.summary.median_student_elective_percent)
             self.assertEqual(summary["annual_choices"][0]["students"], self.summary.annual_choices[0].students)
-            self.assertIn("Student Annual Elective Satisfaction:", (first / "summary.txt").read_text(encoding="utf-8"))
+            self.assertIn("Student Annual Elective Satisfaction (", (first / "summary.txt").read_text(encoding="utf-8"))
             run = json.loads((second / "run-metadata.json").read_text(encoding="utf-8"))
             self.assertEqual(run["source_workbook_sha256"], hashlib.sha256(b"same model, different workbook bytes").hexdigest())
             self.assertEqual(run["model_sha256"], metadata["model_sha256"])

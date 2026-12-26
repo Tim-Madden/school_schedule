@@ -189,3 +189,8 @@ the new solver. Add features only when the agreed school rules and measurements 
 
 
 I want to keep the input data model its own package so I can provide it in a webpage I already have working
+
+
+## Are there electives that link across semesters
+- do I need a flag for "must have same time, teacher, students"
+- if they link across semesters how do I value the choice?

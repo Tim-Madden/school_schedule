@@ -6,7 +6,10 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
-from statistics import mean, pstdev
+from math import floor, isfinite
+from statistics import mean, median, pstdev
+
+import numpy as np
 
 from timetabling.evaluation import Evaluation, evaluate
 from timetabling.input import (
@@ -14,6 +17,7 @@ from timetabling.input import (
     course_core_types,
     course_repeatability,
     elective_targets,
+    linked_elective_requests,
     placeholder_wish,
     require_integer,
     require_text,
@@ -54,38 +58,83 @@ class SatisfactionReport:
     evaluation: Evaluation
     mean_student_elective_percent: float | None = None
     lowest_student_count: int = 0
+    elective_spread_lower: float | None = None
+    elective_spread_upper: float | None = None
+    elective_spread_coverage_percent: float = 80.0
+    median_student_elective_percent: float | None = None
 
     def to_text(self) -> str:
         def percent(value: float | None) -> str:
             return "N/A" if value is None else f"{value:.1f}%"
 
+        def whole_percent(value: float | None) -> str:
+            if value is None:
+                return "N/A"
+            rounded = floor(abs(value) + 0.5)
+            return f"{-rounded if value < 0 else rounded}%"
+
+        spread_label = f"{floor(self.elective_spread_coverage_percent + 0.5)}% Spread"
         rows = [
             f"Overall Satisfaction: {percent(self.overall.percent)}",
             f"Course Satisfaction: {percent(self.course.percent)}",
             f"Room Satisfaction: {percent(self.room.percent)}",
             f"Plan / Admin Satisfaction: {percent(self.plan_admin.percent)}",
             f"Student Satisfaction (core): {percent(self.core.percent)}",
-            f"Elective Course Satisfaction: {percent(self.elective.percent)}",
-            f"Mean Student Elective Satisfaction: {percent(self.mean_student_elective_percent)}",
-            f"Student Elective Fairness (population standard deviation): {percent(self.elective_standard_deviation)}",
-            f"Lowest Student Elective Satisfaction: {percent(self.lowest_student_elective_percent)}",
+            f"Quality: {percent(self.mean_student_elective_percent)}",
+            f"Fairness: {percent(self.lowest_student_elective_percent)}",
+            f"{spread_label}: {whole_percent(self.elective_spread_lower)} --> "
+            f"{whole_percent(self.median_student_elective_percent)} <-- {whole_percent(self.elective_spread_upper)}",
             f"Students at Lowest Elective Satisfaction: {self.lowest_student_count}",
             f"Students without an elective ideal: {self.no_elective_requirement_students}",
             f"Checked hard violations: {len(self.evaluation.violations)}",
             f"Any record inconsistencies: {len(self.evaluation.record_issues)}",
             f"Unchecked rules: {', '.join(self.evaluation.unchecked_rules)}",
-            "Student Annual Elective Satisfaction:",
+            "Student Annual Elective Satisfaction (each # is approximately 2.5% of students):",
         ]
-        for group in self.annual_choices:
+        groups = sorted(
+            self.annual_choices,
+            key=lambda group: (
+                group.average_satisfaction_percent is None,
+                -group.average_satisfaction_percent if group.average_satisfaction_percent is not None else 0,
+            ),
+        )
+        bars = ["#" * round(group.population_percent / 2.5) for group in groups]
+        bar_width = max((len(bar) for bar in bars), default=0)
+        count_width = max((len(str(group.students)) for group in groups), default=0)
+        average_width = max(
+            (len(percent(group.average_satisfaction_percent)) for group in groups), default=0
+        )
+        for group, bar in zip(groups, bars, strict=True):
             label = ", ".join(group.choices) if group.choices is not None else "Other"
             if not label:
                 label = "No electives received"
-            bar = "#" * round(group.population_percent / 2.5)
             rows.append(
-                f"  {label}: {bar} {group.population_percent:.1f}% "
-                f"({group.students} students; average {percent(group.average_satisfaction_percent)})"
+                f"  {bar:<{bar_width}}  {group.population_percent:5.1f}%  "
+                f"{group.students:>{count_width}} students  "
+                f"avg {percent(group.average_satisfaction_percent):>{average_width}}  {label}"
             )
         return "\n".join(rows)
+
+
+def _elective_ideal_weights(
+    weights: Mapping[int, int],
+    requests: Mapping[tuple[str, str, str], int],
+    core_types: Mapping[tuple[str, str], bool],
+) -> dict[tuple[str, str], list[int]]:
+    counts = Counter(
+        (student, semester, rank)
+        for (student, semester, course), rank in requests.items()
+        if rank != 0 and not core_types[(semester, course)]
+    )
+    extras: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for (student, semester, rank), count in counts.items():
+        if count > 1:
+            extras[(student, semester)].extend([weights[rank]] * (count - 1))
+    baseline = [weight for rank, weight in weights.items() if rank != 0]
+    return {
+        key: sorted(baseline + additional, reverse=True)
+        for key, additional in extras.items()
+    }
 
 
 def _annual_elective_totals(
@@ -99,19 +148,31 @@ def _annual_elective_totals(
     ideal: Counter[str] = Counter()
     assigned: Counter[tuple[str, str]] = Counter()
     ideal_weights = sorted((weight for rank, weight in weights.items() if rank != 0), reverse=True)
+    per_semester_weights = _elective_ideal_weights(weights, requests, core_types)
     for key, count in fulfilled.items():
-        if not core_types[(key[1], key[2])]:
+        if not core_types[(key[1], key[2])] and requests.get(key) != 0:
             assigned[key[:2]] += count
             if key in requests and (rank := requests[key]) != 0:
                 earned[key[0]] += weights[rank] * count
     for student, semester in targets.keys() | assigned.keys():
         count = max(targets.get((student, semester), 0), assigned[(student, semester)])
-        ideal[student] += sum(ideal_weights[:count])
+        ideal[student] += sum(per_semester_weights.get((student, semester), ideal_weights)[:count])
     return earned, ideal
 
 
-def report_satisfaction(school: TimetableInput, solution: Solution) -> SatisfactionReport:
+def validate_spread_coverage(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("Elective spread coverage must be a number")
+    if not isfinite(value) or not 0 < value <= 100:
+        raise ValueError("Elective spread coverage must be greater than 0 and at most 100")
+    return float(value)
+
+
+def report_satisfaction(
+    school: TimetableInput, solution: Solution, *, spread_coverage_percent: float = 80.0,
+) -> SatisfactionReport:
     """Report percentages; ranking and teacher blocks are separate from optimization scoring."""
+    spread_coverage_percent = validate_spread_coverage(spread_coverage_percent)
     tables = school.tables
     required = (
         "students", "semesters", "student_semester", "student_wishes", "wishes", "course_offerings", "subjects",
@@ -159,6 +220,7 @@ def report_satisfaction(school: TimetableInput, solution: Solution) -> Satisfact
         requests[key] = rank
         if rank != 0:
             ranks.add((*key[:2], rank))
+    elective_requests = linked_elective_requests(offerings, core_types, requests)
 
     course_scores = {
         (require_text(row, "teacher"), require_text(row, "course")): require_integer(row, "teacher_course_score")
@@ -284,12 +346,12 @@ def report_satisfaction(school: TimetableInput, solution: Solution) -> Satisfact
     core_keys = {key for key, rank in requests.items() if rank == 0}
     core = Satisfaction(len(core_keys & fulfilled.keys()), len(core_keys))
     earned_by_student, ideal_by_student = _annual_elective_totals(
-        elective_targets(requests, core_types), {rank: value[0] for rank, value in wishes.items()}, requests,
+        elective_targets(elective_requests, core_types), {rank: value[0] for rank, value in wishes.items()}, elective_requests,
         fulfilled, core_types,
     )
     choices_by_student: dict[str, list[int]] = defaultdict(list)
     for key, count in fulfilled.items():
-        rank = requests.get(key, any_rank)
+        rank = elective_requests.get(key, any_rank)
         if not core_types[(key[1], key[2])] and rank != 0:
             choices_by_student[key[0]].extend([rank] * count)
     exact_ratios = {
@@ -298,6 +360,12 @@ def report_satisfaction(school: TimetableInput, solution: Solution) -> Satisfact
         for student in students
     }
     ratios = {student: 100 * float(ratio) for student, ratio in exact_ratios.items()}
+    tail_percent = (100 - spread_coverage_percent) / 2
+    spread_lower, spread_upper = (
+        (float(value) for value in np.percentile(
+            list(ratios.values()), (tail_percent, 100 - tail_percent), method="linear"
+        )) if ratios else (None, None)
+    )
     lowest_ratio = min(exact_ratios.values()) if exact_ratios else None
     groups: dict[tuple[int, ...], list[str]] = defaultdict(list)
     for student in students:
@@ -326,4 +394,6 @@ def report_satisfaction(school: TimetableInput, solution: Solution) -> Satisfact
         sum(ideal_by_student[student] <= 0 for student in students), tuple(histogram), evaluation,
         mean(ratios.values()) if ratios else None,
         sum(ratio == lowest_ratio for ratio in exact_ratios.values()),
+        spread_lower, spread_upper, spread_coverage_percent,
+        median(ratios.values()) if ratios else None,
     )

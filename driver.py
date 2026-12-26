@@ -1,26 +1,33 @@
-import argparse
-import json
-import sys
-from dataclasses import asdict
-from pathlib import Path
-
-from schedule_validator import validate_workbook
-
-import config
+from time import perf_counter
 
 
 def test_input_model():
+    from schedule_validator import validate_workbook
+
+    import config
+
     workbook = config.RAW_SCHOOL_DIR / "Demo One Year.xlsx"
     return validate_workbook(workbook.read_bytes())
 
 
 if __name__ == "__main__":
+    command_started = perf_counter()
+    import argparse
+    import json
+    import sys
+    from dataclasses import asdict
+    from pathlib import Path
+
+    import config
+
     parser = argparse.ArgumentParser(description="Validate or solve the demo school workbook.")
-    parser.add_argument("--solve", action="store_true", help="Run the two-phase scheduler.")
+    parser.add_argument("--solve", action="store_true", help="Run the scheduler.")
     parser.add_argument("--master-seconds", type=float, default=60.0, help="Master-schedule time budget.")
     parser.add_argument("--student-seconds", type=float, default=30.0, help="Student-assignment time budget.")
     parser.add_argument("--feedback-rounds", type=int, default=1, help="Maximum elective feedback rounds; 0 disables.")
     parser.add_argument("--feedback-seconds", type=float, default=30.0, help="Total feedback time budget.")
+    parser.add_argument("--joint-seconds", type=float, default=30.0, help="Joint optimization budget; 0 disables.")
+    parser.add_argument("--joint-courses", type=int, default=6, help="Neighborhood course count; 0 searches all.")
     parser.add_argument("--seed", type=int, default=0, help="Solver random seed.")
     parser.add_argument("--workers", type=int, default=8, help="Number of CP-SAT workers.")
     parser.add_argument("--output", type=Path, help="Write the complete solution to a new JSON file.")
@@ -42,7 +49,7 @@ if __name__ == "__main__":
         try:
             solve_config = SolveConfig(
                 args.master_seconds, args.student_seconds, args.seed, args.workers,
-                args.feedback_rounds, args.feedback_seconds,
+                args.feedback_rounds, args.feedback_seconds, args.joint_seconds, args.joint_courses,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -70,6 +77,13 @@ if __name__ == "__main__":
             print(f"Solution saved to {args.output}")
         print(f"Status: {'checked requirements met' if result.checked_requirements_met else 'incomplete'}")
         print(f"Master phase: {result.master_status}; student phase: {result.student_status}")
+        for phase in result.phase_reports:
+            print(f"{phase.name}: {phase.status}; objective: {phase.objective}; bound: {phase.bound}")
+        print(f"Joint scope: {result.joint_scope}")
+        for phase in result.joint_phases:
+            print(f"Joint {phase.name}: {phase.status}; objective: {phase.objective}; bound: {phase.bound}")
+        if result.used_joint:
+            print("Returned the joint optimization result.")
         print(
             f"Feedback: {result.feedback_status}; attempts: {result.feedback_attempts}; "
             f"improvements: {result.feedback_improvements}"
@@ -87,6 +101,16 @@ if __name__ == "__main__":
         print(f"Elective requirement shortfall: {result.elective_shortfall}")
         print(f"Unfilled Any periods: {len(result.solution.unfilled_periods)}")
         print(report_satisfaction(school, result.solution).to_text())
+        if result.timings is not None:
+            timings = result.timings
+            print("Solver wall-clock time:")
+            print(f"  Baseline construction: {timings.construction_seconds:.2f} s")
+            print(f"  Initial master schedule: {timings.master_seconds:.2f} s")
+            print(f"  Initial student assignment: {timings.student_seconds:.2f} s")
+            for label, seconds in (("Feedback", timings.feedback_seconds), ("Joint optimization", timings.joint_seconds)):
+                print(f"  {label}: {f'{seconds:.2f} s' if seconds is not None else 'disabled'}")
+            print(f"  Total solve (including evaluation and overhead): {timings.total_seconds:.2f} s")
+        print(f"Command wall-clock time from script entry: {perf_counter() - command_started:.2f} s")
         raise SystemExit(0 if result.checked_requirements_met else 2)
 
     for name, df in report.frames.items():

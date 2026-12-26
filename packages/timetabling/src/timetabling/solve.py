@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import isfinite
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import TYPE_CHECKING
 
 from timetabling.construct import construct
@@ -27,17 +27,41 @@ class SolveConfig:
     workers: int = 8
     feedback_rounds: int = 1
     feedback_seconds: float = 30.0
+    joint_seconds: float = 30.0
+    joint_courses: int = 6
 
     def __post_init__(self) -> None:
         for value in (self.master_seconds, self.student_seconds, self.feedback_seconds):
             if not isfinite(value) or value <= 0:
                 raise ValueError("Phase time limits must be finite and positive")
+        if not isfinite(self.joint_seconds) or self.joint_seconds < 0:
+            raise ValueError("joint_seconds must be finite and nonnegative")
         if isinstance(self.seed, bool) or not isinstance(self.seed, int) or not 0 <= self.seed < 2**31:
             raise ValueError("seed must be an integer from 0 to 2**31 - 1")
         if isinstance(self.workers, bool) or not isinstance(self.workers, int) or self.workers < 1:
             raise ValueError("workers must be a positive integer")
         if isinstance(self.feedback_rounds, bool) or not isinstance(self.feedback_rounds, int) or self.feedback_rounds < 0:
             raise ValueError("feedback_rounds must be a nonnegative integer")
+        if isinstance(self.joint_courses, bool) or not isinstance(self.joint_courses, int) or self.joint_courses < 0:
+            raise ValueError("joint_courses must be a nonnegative integer")
+
+
+@dataclass(frozen=True)
+class OptimizationPhase:
+    name: str
+    status: str
+    objective: float | None = None
+    bound: float | None = None
+
+
+@dataclass(frozen=True)
+class SolveTimings:
+    construction_seconds: float
+    master_seconds: float
+    student_seconds: float
+    feedback_seconds: float | None
+    joint_seconds: float | None
+    total_seconds: float
 
 
 @dataclass(frozen=True)
@@ -54,6 +78,11 @@ class SolveResult:
     feedback_attempts: int = 0
     feedback_improvements: int = 0
     feedback_status: str = "disabled"
+    joint_phases: tuple[OptimizationPhase, ...] = ()
+    used_joint: bool = False
+    joint_scope: str = "disabled"
+    phase_reports: tuple[OptimizationPhase, ...] = ()
+    timings: SolveTimings | None = field(default=None, compare=False)
 
     @property
     def checked_requirements_met(self) -> bool:
@@ -82,6 +111,10 @@ def _master(
     config: SolveConfig,
     *,
     feedback: Mapping[tuple[str, str, str], int] | None = None,
+    joint_phases: list[OptimizationPhase] | None = None,
+    joint_courses: frozenset[tuple[str, str]] | None = None,
+    phase_reports: list[OptimizationPhase] | None = None,
+    phase_prefix: str = "master",
 ) -> tuple[Solution, str]:
     from ortools.sat.python import cp_model
 
@@ -183,7 +216,16 @@ def _master(
     for left, right in pairs:
         mismatch = model.NewBoolVar(f"link_{left}_{right}")
         mismatches.append(mismatch)
-        model.AddHint(mismatch, 1)
+        if joint_phases is None:
+            model.AddHint(mismatch, 1)
+        else:
+            placements = [
+                Counter((section.teacher, section.period) for section in initial.sections
+                        if section.offering_id == offering and section.teacher is not None
+                        and section.room is not None and section.period is not None)
+                for offering in (left, right)
+            ]
+            model.AddHint(mismatch, int(placements[0] != placements[1]))
         keys = {(teacher, period) for offering, teacher, period in linked_slots if offering in (left, right)}
         for teacher, period in keys:
             model.Add(
@@ -195,15 +237,41 @@ def _master(
     solver = _solver(remaining, config.seed, config.workers)
     status = solver.Solve(model)
     name = solver.StatusName(status)
+    if joint_phases is not None:
+        joint_phases.append(OptimizationPhase(
+            "placement", name,
+            solver.ObjectiveValue() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
+            solver.BestObjectiveBound() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
+        ))
+    elif phase_reports is not None:
+        phase_reports.append(OptimizationPhase(
+            f"{phase_prefix}_placement", name,
+            solver.ObjectiveValue() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
+            solver.BestObjectiveBound() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
+        ))
     if status == cp_model.MODEL_INVALID:
         raise ValueError(f"Invalid master scheduling model: {model.Validate()}")
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return initial, name
     remaining = deadline - monotonic()
-    if remaining > 0.1:
+    joint_enrollments: dict[int, list[str]] | None = None
+    if joint_phases is not None and remaining > 0.1:
+        from timetabling.joint import refine_joint
+
+        refined_joint = refine_joint(
+            school, initial, model, solver, options, unplaced, planning, mismatches, pairs,
+            remaining, config.seed, config.workers, joint_phases, joint_courses,
+        )
+        if refined_joint is None:
+            return initial, "JOINT_NO_SOLUTION"
+        solver, name, joint_enrollments = refined_joint
+    elif joint_phases is not None:
+        joint_phases.append(OptimizationPhase("joint_model", "TIME_LIMIT"))
+        return initial, "JOINT_NO_SOLUTION"
+    elif remaining > 0.1:
         refined = _refine_master(
             school, initial, model, solver, options, unplaced, planning, mismatches, pairs,
-            remaining, config.seed, config.workers, feedback,
+            remaining, config.seed, config.workers, feedback, phase_reports, phase_prefix,
         )
         if refined is not None:
             solver, name = refined
@@ -235,7 +303,31 @@ def _master(
             if (semester, teacher, period) not in used:
                 blocks.append(TeacherBlock(teacher, semester, period, require_text(row, "block_reason")))
                 used.add((semester, teacher, period))
-    return Solution(tuple(sections), teacher_blocks=tuple(blocks)), name
+    if joint_enrollments is None:
+        return Solution(tuple(sections), teacher_blocks=tuple(blocks)), name
+    sections = [
+        replace(section, student_ids=tuple(joint_enrollments.get(index, ())))
+        for index, section in enumerate(sections)
+    ]
+    fulfilled = {
+        (student, section.semester, require_text(offerings[section.offering_id], "course"))
+        for section in sections for student in section.student_ids
+    }
+    unmet = tuple(
+        StudentRequest(require_text(row, "student_id"), require_text(row, "semester"), require_text(row, "course"))
+        for row in tables["student_wishes"]
+        if (require_text(row, "student_id"), require_text(row, "semester"), require_text(row, "course")) not in fulfilled
+    )
+    occupied = {
+        (student, section.semester, section.period)
+        for section in sections for student in section.student_ids
+    }
+    unfilled = tuple(
+        UnfilledPeriod(student, semester, period)
+        for student in (require_text(row, "student_id") for row in tables["students"])
+        for semester in semesters for period in periods if (student, semester, period) not in occupied
+    )
+    return Solution(tuple(sections), unmet, unfilled, tuple(blocks)), name
 
 
 def _refine_master(
@@ -252,6 +344,8 @@ def _refine_master(
     seed: int,
     workers: int,
     feedback: Mapping[tuple[str, str, str], int] | None,
+    phase_reports: list[OptimizationPhase] | None,
+    phase_prefix: str,
 ) -> tuple[cp_model.CpSolver, str] | None:
     from ortools.sat.python import cp_model
 
@@ -374,6 +468,12 @@ def _refine_master(
         return None
     solver = _solver(remaining, seed, workers)
     status = solver.Solve(model)
+    if phase_reports is not None:
+        phase_reports.append(OptimizationPhase(
+            f"{phase_prefix}_refinement", solver.StatusName(status),
+            solver.ObjectiveValue() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
+            solver.BestObjectiveBound() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
+        ))
     if status == cp_model.MODEL_INVALID:
         raise ValueError(f"Invalid master refinement model: {model.Validate()}")
     incumbent_score = sum(cohorts[cohort] for cohort, _ in selected)
@@ -394,6 +494,8 @@ def _students(
     config: SolveConfig,
     *,
     preserve_core: frozenset[tuple[str, str, str]] = frozenset(),
+    phase_reports: list[OptimizationPhase] | None = None,
+    phase_prefix: str = "student",
 ) -> tuple[Solution, str, bool]:
     from ortools.sat.python import cp_model
 
@@ -549,6 +651,12 @@ def _students(
     solver = _solver(config.student_seconds, config.seed, config.workers)
     status = solver.Solve(model)
     name = solver.StatusName(status)
+    if phase_reports is not None:
+        phase_reports.append(OptimizationPhase(
+            f"{phase_prefix}_assignment", name,
+            solver.ObjectiveValue() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
+            solver.BestObjectiveBound() if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None,
+        ))
     if status == cp_model.MODEL_INVALID:
         raise ValueError(f"Invalid student assignment model: {model.Validate()}")
     if status == cp_model.INFEASIBLE:
@@ -636,10 +744,17 @@ def _elective_bottlenecks(school: TimetableInput, solution: Solution) -> Counter
 
 def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveResult:
     """Find a master schedule, then prioritize core requests and student requirements."""
+    started = perf_counter()
     config = config if config is not None else SolveConfig()
     initial = construct(school).solution
-    master, master_status = _master(school, initial, config)
-    solution, student_status, used_greedy = _students(school, master, config)
+    construction_seconds = perf_counter() - started
+    phase_reports: list[OptimizationPhase] = []
+    phase_started = perf_counter()
+    master, master_status = _master(school, initial, config, phase_reports=phase_reports)
+    master_seconds = perf_counter() - phase_started
+    phase_started = perf_counter()
+    solution, student_status, used_greedy = _students(school, master, config, phase_reports=phase_reports)
+    student_seconds = perf_counter() - phase_started
     offerings = {require_integer(row, "offering_id"): row for row in school.tables["course_offerings"]}
     requests = {
         (require_text(row, "student_id"), require_text(row, "semester"), require_text(row, "course")):
@@ -686,6 +801,7 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
         solution, assessment = initial, baseline_assessment
         missing_core, core_shortfall, elective_shortfall = baseline_deficits
         quality = baseline_quality
+    feedback_started = perf_counter() if config.feedback_rounds else None
     feedback_attempts = feedback_improvements = 0
     feedback_status = "disabled" if config.feedback_rounds == 0 else "round_limit"
     feedback_deadline = monotonic() + config.feedback_seconds
@@ -716,7 +832,10 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
             )
             protected = frozenset(key for key in fulfilled_requests(solution) if requests.get(key) == 0)
             feedback_attempts += 1
-            candidate_master, next_master_status = _master(school, solution, round_config, feedback=bottlenecks)
+            candidate_master, next_master_status = _master(
+                school, solution, round_config, feedback=bottlenecks, phase_reports=phase_reports,
+                phase_prefix=f"feedback_{attempt + 1}_master",
+            )
             if next_master_status not in ("OPTIMAL", "FEASIBLE"):
                 feedback_status = f"master_{next_master_status.lower()}"
                 continue
@@ -726,7 +845,8 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
                 break
             round_config = replace(round_config, student_seconds=remaining)
             candidate, next_student_status, next_greedy = _students(
-                school, candidate_master, round_config, preserve_core=protected
+                school, candidate_master, round_config, preserve_core=protected, phase_reports=phase_reports,
+                phase_prefix=f"feedback_{attempt + 1}_student",
             )
             if next_student_status == "INFEASIBLE":
                 feedback_status = "student_infeasible"
@@ -752,7 +872,56 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
                     break
             else:
                 feedback_status = "no_improvement"
+    feedback_seconds = perf_counter() - feedback_started if feedback_started is not None else None
+    joint_started = perf_counter() if config.joint_seconds else None
+    joint_phases: list[OptimizationPhase] = []
+    used_joint = False
+    joint_scope = "disabled"
+    if config.joint_seconds:
+        from timetabling.joint import select_joint_courses
+
+        selected_courses = (
+            select_joint_courses(school, solution, config.joint_courses) if config.joint_courses else None
+        )
+        joint_scope = f"neighborhood ({len(selected_courses)} course-semesters)" if selected_courses is not None else "full"
+        joint_config = replace(config, master_seconds=config.joint_seconds, feedback_rounds=0)
+        candidate, joint_status = _master(
+            school, solution, joint_config, joint_phases=joint_phases, joint_courses=selected_courses
+        )
+        protected = {key for key in fulfilled_requests(solution) if requests.get(key) == 0}
+        if (joint_status in ("OPTIMAL", "FEASIBLE") and len(joint_phases) > 1
+                and protected.issubset(fulfilled_requests(candidate))):
+            from timetabling.satisfaction import report_satisfaction
+
+            def balanced(candidate: Solution) -> int:
+                report = report_satisfaction(school, candidate)
+                total = 0
+                for score in (report.overall, report.elective):
+                    if score.ideal > 0:
+                        scaled = abs(score.earned) * 10000 // score.ideal
+                        total += scaled if score.earned >= 0 else -scaled
+                return total
+
+            candidate_evaluation = evaluate(school, candidate)
+            next_missing, next_core, next_elective = deficits(candidate)
+            candidate_rank = (
+                len(candidate_evaluation.violations), next_missing, next_core, next_elective, -balanced(candidate)
+            )
+            incumbent_rank = (
+                len(assessment.violations), missing_core, core_shortfall, elective_shortfall, -balanced(solution)
+            )
+            if candidate_rank < incumbent_rank:
+                solution, assessment = candidate, candidate_evaluation
+                missing_core, core_shortfall, elective_shortfall = next_missing, next_core, next_elective
+                used_baseline = used_greedy = False
+                used_joint = True
+    joint_seconds = perf_counter() - joint_started if joint_started is not None else None
+    timings = SolveTimings(
+        construction_seconds, master_seconds, student_seconds, feedback_seconds, joint_seconds,
+        perf_counter() - started,
+    )
     return SolveResult(
         solution, assessment, master_status, student_status, used_greedy, used_baseline, missing_core,
         core_shortfall, elective_shortfall, feedback_attempts, feedback_improvements, feedback_status,
+        tuple(joint_phases), used_joint, joint_scope, tuple(phase_reports), timings,
     )

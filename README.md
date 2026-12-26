@@ -16,7 +16,7 @@ Run `python driver.py` to read and validate the demo workbook.
 Run a two-phase solve with:
 
 ```powershell
-python driver.py --solve --master-seconds 60 --student-seconds 30 --feedback-rounds 1 --feedback-seconds 30 --seed 0 --workers 8 --output data\solution.json
+python driver.py --solve --master-seconds 60 --student-seconds 30 --feedback-rounds 1 --feedback-seconds 30 --joint-seconds 30 --seed 0 --workers 8 --output data\solution.json
 ```
 
 The master phase uses OR-Tools CP-SAT to place sections, linked offerings, and explicit teacher planning blocks.
@@ -33,6 +33,27 @@ a strictly better checked result is retained. It cannot resolve every shortfall,
 `--feedback-rounds 0` disables this phase; `--feedback-seconds` is a shared budget for all feedback rounds.
 The reported feedback status and counts indicate why it stopped and whether a trial was retained.
 
+The joint phase models section placements and actual student assignments together. After placement, it
+prioritizes fulfilled core requests, core shortfalls, and elective shortfalls, in that order. It then maximizes
+an equal-weight sum of elective satisfaction and overall teacher satisfaction, using the same percentages as the
+report, truncated to hundredths of a percentage point. If there is no elective ideal, only teacher satisfaction
+is used. Existing fulfilled core requests are protected; linked student enrollments remain together. The previous
+solution is retained if a joint trial is not better under these priorities.
+
+By default, the joint phase moves a neighborhood of six course-semesters selected from student conflicts and
+teacher preference opportunities; linked offerings are added as needed, so the actual count can be larger.
+Other section placements stay fixed while students may be reassigned. `--joint-courses 0` removes this
+neighborhood restriction, and `--joint-seconds 0` disables joint optimization. Unrestricted models can be much
+larger and may not find an improvement within the time budget.
+
+The command reports objective values and bounds for the individual solver trials; unavailable values are shown as
+`None`. These numbers describe the stated model and objective, not necessarily the returned solution if a
+baseline or greedy fallback was retained. Later joint phases fix the best value found for each earlier priority;
+their bounds are conditional on those values, the placement objective, protected core requests, and any
+neighborhood restriction. An `OPTIMAL` status therefore does not prove that the entire school schedule is
+globally optimal. The combined satisfaction objective is the sum of the two percentages in hundredths of a
+percentage point: for example, 17000 represents 85% + 85%.
+
 The command reports checked violations, missing core requests, requirement shortfalls, unfilled periods, phase
 statuses, satisfaction, and unchecked rules. Exit code 0 means the currently checked constraints and student
 requirements are met; 2 means the returned best-effort schedule is incomplete; 1 indicates an input or dependency
@@ -44,6 +65,11 @@ file as sensitive student data and store it securely; do not commit it. The exam
 
 Time budgets limit solver search and master model construction, not workbook validation or all preprocessing;
 individual model-building or evaluation steps can overrun a phase or feedback deadline.
+Wall-clock timings report baseline construction, the initial master and student phases, feedback, joint
+optimization, and total solve time (including evaluation and other overhead). Disabled phases are shown as
+disabled and recorded as `null` in the output JSON. `SolveResult.timings` exposes these values in seconds;
+the JSON export includes them. The command also prints elapsed time from its main entry through report
+generation and output, including imports, workbook validation, and JSON writing, but excluding Python startup.
 Increase them when needed; no minimum runtime or solution quality is guaranteed. Phase statuses describe the
 constraint solver's result. If it finds no student assignment within its budget, a deterministic greedy
 assignment is returned instead; the better baseline is retained if the new result is worse. Core-clash estimates

@@ -19,6 +19,8 @@ if __name__ == "__main__":
     parser.add_argument("--solve", action="store_true", help="Run the two-phase scheduler.")
     parser.add_argument("--master-seconds", type=float, default=60.0, help="Master-schedule time budget.")
     parser.add_argument("--student-seconds", type=float, default=30.0, help="Student-assignment time budget.")
+    parser.add_argument("--feedback-rounds", type=int, default=1, help="Maximum elective feedback rounds; 0 disables.")
+    parser.add_argument("--feedback-seconds", type=float, default=30.0, help="Total feedback time budget.")
     parser.add_argument("--seed", type=int, default=0, help="Solver random seed.")
     parser.add_argument("--workers", type=int, default=8, help="Number of CP-SAT workers.")
     parser.add_argument("--output", type=Path, help="Write the complete solution to a new JSON file.")
@@ -38,7 +40,10 @@ if __name__ == "__main__":
         from timetabling import SolveConfig, from_report, report_satisfaction, solve
 
         try:
-            solve_config = SolveConfig(args.master_seconds, args.student_seconds, args.seed, args.workers)
+            solve_config = SolveConfig(
+                args.master_seconds, args.student_seconds, args.seed, args.workers,
+                args.feedback_rounds, args.feedback_seconds,
+            )
         except ValueError as exc:
             parser.error(str(exc))
         school = from_report(report)
@@ -65,6 +70,10 @@ if __name__ == "__main__":
             print(f"Solution saved to {args.output}")
         print(f"Status: {'checked requirements met' if result.checked_requirements_met else 'incomplete'}")
         print(f"Master phase: {result.master_status}; student phase: {result.student_status}")
+        print(
+            f"Feedback: {result.feedback_status}; attempts: {result.feedback_attempts}; "
+            f"improvements: {result.feedback_improvements}"
+        )
         if result.used_baseline:
             print("Returned the better baseline schedule.")
         elif result.used_greedy_students:

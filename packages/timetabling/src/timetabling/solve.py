@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from math import isfinite
 from time import monotonic
@@ -12,7 +13,7 @@ from timetabling.construct import construct
 from timetabling.evaluation import Evaluation, evaluate
 from timetabling.input import TimetableInput, linked_offering_pairs, require_integer, require_text
 from timetabling.linked_students import linked_section_components
-from timetabling.models import Solution, StudentRequest, TeacherBlock, UnfilledPeriod
+from timetabling.models import Section, Solution, StudentRequest, TeacherBlock, UnfilledPeriod
 
 if TYPE_CHECKING:
     from ortools.sat.python import cp_model
@@ -24,15 +25,19 @@ class SolveConfig:
     student_seconds: float = 30.0
     seed: int = 0
     workers: int = 8
+    feedback_rounds: int = 1
+    feedback_seconds: float = 30.0
 
     def __post_init__(self) -> None:
-        for value in (self.master_seconds, self.student_seconds):
+        for value in (self.master_seconds, self.student_seconds, self.feedback_seconds):
             if not isfinite(value) or value <= 0:
                 raise ValueError("Phase time limits must be finite and positive")
         if isinstance(self.seed, bool) or not isinstance(self.seed, int) or not 0 <= self.seed < 2**31:
             raise ValueError("seed must be an integer from 0 to 2**31 - 1")
         if isinstance(self.workers, bool) or not isinstance(self.workers, int) or self.workers < 1:
             raise ValueError("workers must be a positive integer")
+        if isinstance(self.feedback_rounds, bool) or not isinstance(self.feedback_rounds, int) or self.feedback_rounds < 0:
+            raise ValueError("feedback_rounds must be a nonnegative integer")
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,9 @@ class SolveResult:
     missing_core_requests: int
     core_shortfall: int
     elective_shortfall: int
+    feedback_attempts: int = 0
+    feedback_improvements: int = 0
+    feedback_status: str = "disabled"
 
     @property
     def checked_requirements_met(self) -> bool:
@@ -68,7 +76,13 @@ def _solver(seconds: float, seed: int, workers: int) -> cp_model.CpSolver:
     return solver
 
 
-def _master(school: TimetableInput, initial: Solution, config: SolveConfig) -> tuple[Solution, str]:
+def _master(
+    school: TimetableInput,
+    initial: Solution,
+    config: SolveConfig,
+    *,
+    feedback: Mapping[tuple[str, str, str], int] | None = None,
+) -> tuple[Solution, str]:
     from ortools.sat.python import cp_model
 
     deadline = monotonic() + config.master_seconds
@@ -189,7 +203,7 @@ def _master(school: TimetableInput, initial: Solution, config: SolveConfig) -> t
     if remaining > 0.1:
         refined = _refine_master(
             school, initial, model, solver, options, unplaced, planning, mismatches, pairs,
-            remaining, config.seed, config.workers,
+            remaining, config.seed, config.workers, feedback,
         )
         if refined is not None:
             solver, name = refined
@@ -237,6 +251,7 @@ def _refine_master(
     seconds: float,
     seed: int,
     workers: int,
+    feedback: Mapping[tuple[str, str, str], int] | None,
 ) -> tuple[cp_model.CpSolver, str] | None:
     from ortools.sat.python import cp_model
 
@@ -250,9 +265,11 @@ def _refine_master(
     cohorts = Counter(
         (semester, tuple(sorted(courses))) for (_, semester), courses in requested_by_student.items()
     )
-    if not cohorts:
+    if not cohorts and not feedback:
         return None
     core_courses = {(semester, course) for semester, courses in cohorts for course in courses}
+    for semester, first, second in feedback or ():
+        core_courses.update(((semester, first), (semester, second)))
     period_options: dict[tuple[str, str, str], list[cp_model.IntVar]] = defaultdict(list)
     for section, choices in zip(initial.sections, options, strict=True):
         offering = offerings.get(section.offering_id)
@@ -328,7 +345,30 @@ def _refine_master(
     for request, choices in proxy_by_request.items():
         for period, variable in choices:
             model.AddHint(variable, int(selected.get(request) == period))
-    model.Maximize(sum(variable * size for variable, size in proxies))
+    overlaps: list[tuple[cp_model.IntVar, int, int]] = []
+    for (semester, first, second), weight in (feedback or {}).items():
+        if weight <= 0 or first == second:
+            raise ValueError("Feedback weights must be positive and refer to different courses")
+        for row in school.tables["periods"]:
+            period = require_text(row, "period")
+            first_slot, second_slot = (semester, first, period), (semester, second, period)
+            if first_slot not in available or second_slot not in available:
+                continue
+            variable = model.NewBoolVar(f"feedback_overlap_{len(overlaps)}")
+            model.Add(variable <= available[first_slot])
+            model.Add(variable <= available[second_slot])
+            model.Add(variable >= available[first_slot] + available[second_slot] - 1)
+            active = int(first_slot in available_incumbent and second_slot in available_incumbent)
+            model.AddHint(variable, active)
+            overlaps.append((variable, weight, active))
+    overlap_bound = sum(weight for _, weight, _ in overlaps)
+    core_weight = overlap_bound + 1
+    if core_weight * sum(size for _, size in proxies) + overlap_bound >= 2**62:
+        raise ValueError("Master feedback exceeds the supported optimization range")
+    model.Maximize(
+        core_weight * sum(variable * size for variable, size in proxies)
+        - sum(variable * weight for variable, weight, _ in overlaps)
+    )
     remaining = seconds - (monotonic() - start)
     if remaining <= 0.1:
         return None
@@ -337,14 +377,24 @@ def _refine_master(
     if status == cp_model.MODEL_INVALID:
         raise ValueError(f"Invalid master refinement model: {model.Validate()}")
     incumbent_score = sum(cohorts[cohort] for cohort, _ in selected)
-    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) and sum(
-        solver.Value(variable) * size for variable, size in proxies
-    ) >= incumbent_score:
-        return solver, solver.StatusName(status)
+    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        candidate_quality = (
+            sum(solver.Value(variable) * size for variable, size in proxies),
+            -sum(solver.Value(variable) * weight for variable, weight, _ in overlaps),
+        )
+        incumbent_quality = (incumbent_score, -sum(weight * active for _, weight, active in overlaps))
+        if candidate_quality >= incumbent_quality:
+            return solver, solver.StatusName(status)
     return None
 
 
-def _students(school: TimetableInput, master: Solution, config: SolveConfig) -> tuple[Solution, str, bool]:
+def _students(
+    school: TimetableInput,
+    master: Solution,
+    config: SolveConfig,
+    *,
+    preserve_core: frozenset[tuple[str, str, str]] = frozenset(),
+) -> tuple[Solution, str, bool]:
     from ortools.sat.python import cp_model
 
     tables = school.tables
@@ -433,6 +483,10 @@ def _students(school: TimetableInput, master: Solution, config: SolveConfig) -> 
                     core_vars.append(variable)
     for choices in by_request.values():
         model.AddAtMostOne(choices)
+    for key in preserve_core:
+        if requests.get(key) != 0:
+            raise ValueError("Only requested core courses can be preserved")
+        model.Add(sum(by_request.get(key, ())) == 1)
     for values in by_slot.values():
         model.AddAtMostOne(values)
     for index, values in by_section.items():
@@ -498,8 +552,11 @@ def _students(school: TimetableInput, master: Solution, config: SolveConfig) -> 
     if status == cp_model.MODEL_INVALID:
         raise ValueError(f"Invalid student assignment model: {model.Validate()}")
     if status == cp_model.INFEASIBLE:
+        if preserve_core:
+            return master, name, False
         raise RuntimeError("Student assignment model is unexpectedly infeasible")
     has_solution = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+    greedy_preserves_core = preserve_core.issubset({key for key, _ in greedy})
     if has_solution:
         selected = {(key, index) for variable, key, index in variables if solver.Value(variable)}
 
@@ -512,8 +569,10 @@ def _students(school: TimetableInput, master: Solution, config: SolveConfig) -> 
                 sum(weights[requests[key]] for key, _ in assignments),
             )
 
-        if quality(greedy) > quality(selected):
+        if greedy_preserves_core and quality(greedy) > quality(selected):
             has_solution = False
+    elif not greedy_preserves_core:
+        return master, name, False
     enrollment: dict[int, list[str]] = defaultdict(list)
     fulfilled: set[tuple[str, str, str]] = set()
     occupied: set[tuple[str, str, str]] = set()
@@ -535,6 +594,46 @@ def _students(school: TimetableInput, master: Solution, config: SolveConfig) -> 
     return Solution(sections, unmet, unfilled, master.teacher_blocks), name, not has_solution
 
 
+def _elective_bottlenecks(school: TimetableInput, solution: Solution) -> Counter[tuple[str, str, str]]:
+    offerings = {require_integer(row, "offering_id"): row for row in school.tables["course_offerings"]}
+    requests: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(list)
+    for row in school.tables["student_wishes"]:
+        requests[(require_text(row, "student_id"), require_text(row, "semester"))].append(
+            (require_text(row, "course"), require_integer(row, "wish_priority"))
+        )
+    sections_by_course: dict[tuple[str, str], list[Section]] = defaultdict(list)
+    assigned: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    for section in solution.sections:
+        offering = offerings.get(section.offering_id)
+        if (
+            offering is None or require_text(offering, "semester") != section.semester
+            or section.teacher is None or section.room is None or section.period is None
+        ):
+            continue
+        course = require_text(offering, "course")
+        sections_by_course[(section.semester, course)].append(section)
+        for student in section.student_ids:
+            assigned[(student, section.semester)].append((course, section.period))
+    bottlenecks: Counter[tuple[str, str, str]] = Counter()
+    for row in school.tables["student_semester"]:
+        key = (require_text(row, "student_id"), require_text(row, "semester"))
+        wishes = requests.get(key, ())
+        enrolled = assigned.get(key, ())
+        enrolled_courses = {course for course, _ in enrolled}
+        elective_courses = {course for course, rank in wishes if rank != 0}
+        if len(enrolled_courses & elective_courses) >= require_integer(row, "elective_count"):
+            continue
+        conflicts: set[tuple[str, str, str]] = set()
+        for course in elective_courses - enrolled_courses:
+            for section in sections_by_course.get((key[1], course), ()):
+                for blocking_course, period in enrolled:
+                    if section.period == period and blocking_course != course:
+                        first, second = sorted((course, blocking_course))
+                        conflicts.add((key[1], first, second))
+        bottlenecks.update(conflicts)
+    return bottlenecks
+
+
 def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveResult:
     """Find a master schedule, then prioritize core requests and student requirements."""
     config = config if config is not None else SolveConfig()
@@ -546,14 +645,18 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
         (require_text(row, "student_id"), require_text(row, "semester"), require_text(row, "course")):
         require_integer(row, "wish_priority") for row in school.tables["student_wishes"]
     }
-    def deficits(candidate: Solution) -> tuple[int, int, int]:
-        fulfilled = {
+
+    def fulfilled_requests(candidate: Solution) -> set[tuple[str, str, str]]:
+        return {
             (student, section.semester, require_text(offerings[section.offering_id], "course"))
             for section in candidate.sections
             if section.offering_id in offerings and section.teacher is not None and section.room is not None
             and section.period is not None
             for student in section.student_ids
         }
+
+    def deficits(candidate: Solution) -> tuple[int, int, int]:
+        fulfilled = fulfilled_requests(candidate)
         counts: Counter[tuple[str, str, bool]] = Counter(
             (student, semester, requests[(student, semester, course)] == 0)
             for student, semester, course in fulfilled if (student, semester, course) in requests
@@ -570,7 +673,10 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
     baseline_assessment = evaluate(school, initial)
     missing_core, core_shortfall, elective_shortfall = deficits(solution)
     baseline_deficits = deficits(initial)
-    quality = (len(assessment.violations), missing_core, core_shortfall + elective_shortfall, -assessment.earned_points)
+    quality = (
+        len(assessment.violations), missing_core, core_shortfall + elective_shortfall,
+        -assessment.earned_points,
+    )
     baseline_quality = (
         len(baseline_assessment.violations), baseline_deficits[0],
         baseline_deficits[1] + baseline_deficits[2], -baseline_assessment.earned_points,
@@ -579,7 +685,74 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
     if used_baseline:
         solution, assessment = initial, baseline_assessment
         missing_core, core_shortfall, elective_shortfall = baseline_deficits
+        quality = baseline_quality
+    feedback_attempts = feedback_improvements = 0
+    feedback_status = "disabled" if config.feedback_rounds == 0 else "round_limit"
+    feedback_deadline = monotonic() + config.feedback_seconds
+    if config.feedback_rounds and assessment.violations:
+        feedback_status = "master_incomplete"
+    elif config.feedback_rounds and elective_shortfall == 0:
+        feedback_status = "requirements_met"
+    else:
+        for attempt in range(config.feedback_rounds):
+            remaining = feedback_deadline - monotonic()
+            if remaining <= 0.1:
+                feedback_status = "time_limit"
+                break
+            bottlenecks = _elective_bottlenecks(school, solution)
+            if not bottlenecks:
+                feedback_status = "no_bottlenecks"
+                break
+            remaining = feedback_deadline - monotonic()
+            if remaining <= 0.1:
+                feedback_status = "time_limit"
+                break
+            round_deadline = monotonic() + remaining / (config.feedback_rounds - attempt)
+            round_config = replace(
+                config,
+                master_seconds=max(0.001, (round_deadline - monotonic()) / 2),
+                seed=(config.seed + attempt + 1) % 2**31,
+                feedback_rounds=0,
+            )
+            protected = frozenset(key for key in fulfilled_requests(solution) if requests.get(key) == 0)
+            feedback_attempts += 1
+            candidate_master, next_master_status = _master(school, solution, round_config, feedback=bottlenecks)
+            if next_master_status not in ("OPTIMAL", "FEASIBLE"):
+                feedback_status = f"master_{next_master_status.lower()}"
+                continue
+            remaining = round_deadline - monotonic()
+            if remaining <= 0.1:
+                feedback_status = "time_limit"
+                break
+            round_config = replace(round_config, student_seconds=remaining)
+            candidate, next_student_status, next_greedy = _students(
+                school, candidate_master, round_config, preserve_core=protected
+            )
+            if next_student_status == "INFEASIBLE":
+                feedback_status = "student_infeasible"
+                continue
+            if not protected.issubset(fulfilled_requests(candidate)):
+                feedback_status = "student_no_solution"
+                continue
+            candidate_evaluation = evaluate(school, candidate)
+            next_missing, next_core, next_elective = deficits(candidate)
+            candidate_quality = (
+                len(candidate_evaluation.violations), next_missing, next_core + next_elective,
+                -candidate_evaluation.earned_points,
+            )
+            if candidate_quality < quality:
+                solution, assessment, quality = candidate, candidate_evaluation, candidate_quality
+                missing_core, core_shortfall, elective_shortfall = next_missing, next_core, next_elective
+                master_status, student_status, used_greedy = next_master_status, next_student_status, next_greedy
+                used_baseline = False
+                feedback_improvements += 1
+                feedback_status = "round_limit"
+                if elective_shortfall == 0:
+                    feedback_status = "requirements_met"
+                    break
+            else:
+                feedback_status = "no_improvement"
     return SolveResult(
         solution, assessment, master_status, student_status, used_greedy, used_baseline, missing_core,
-        core_shortfall, elective_shortfall,
+        core_shortfall, elective_shortfall, feedback_attempts, feedback_improvements, feedback_status,
     )

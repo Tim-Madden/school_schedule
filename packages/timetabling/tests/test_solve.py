@@ -1,11 +1,12 @@
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ortools.sat.python import cp_model
 from test_construct import small_school
 from timetabling import Section, Solution, SolveConfig, TeacherBlock, TimetableState, construct, evaluate, solve
-from timetabling.solve import _master, _students
+from timetabling.solve import _elective_bottlenecks, _master, _students
 
 
 def school_with_requirements():
@@ -28,6 +29,123 @@ def planning(period="P7"):
 
 
 class SolveTests(unittest.TestCase):
+    def test_feedback_spreads_elective_and_preserves_linked_core(self):
+        school = school_with_requirements()
+        fall = {**school.tables["course_offerings"][0], "link_across_semesters": "A"}
+        spring = {**fall, "offering_id": 3, "semester": "Spring"}
+        tables = {
+            **school.tables,
+            "students": ({"student_id": "S1"},),
+            "student_semester": (
+                {"student_id": "S1", "semester": "Fall", "core_count": 1, "elective_count": 1},
+                {"student_id": "S1", "semester": "Spring", "core_count": 1, "elective_count": 0},
+            ),
+            "student_wishes": tuple(r for r in school.tables["student_wishes"] if r["student_id"] == "S1") + (
+                {"student_id": "S1", "semester": "Spring", "course": "A", "wish_priority": 0},
+            ),
+            "course_offerings": (fall, school.tables["course_offerings"][1], spring),
+        }
+        school = replace(school, tables=tables)
+        master = Solution(
+            (
+                Section("fall", 1, "Fall", "T1", "R1", "P1"),
+                Section("elective", 2, "Fall", "T2", "R2", "P1"),
+                Section("spring", 3, "Spring", "T1", "R1", "P1"),
+            ),
+            teacher_blocks=planning(),
+        )
+        config = SolveConfig(master_seconds=5, student_seconds=5, feedback_seconds=5, workers=1)
+        incumbent, _, _ = _students(school, master, config)
+        self.assertEqual(_elective_bottlenecks(school, incumbent), {("Fall", "A", "B"): 1})
+        duplicate = replace(incumbent.sections[1], section_id="duplicate")
+        repeated_sections = replace(incumbent, sections=incumbent.sections + (duplicate,))
+        self.assertEqual(_elective_bottlenecks(school, repeated_sections), {("Fall", "A", "B"): 1})
+        calls = 0
+
+        def master_phase(school, initial, config, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return master, "FEASIBLE"
+            return _master(school, initial, config, **kwargs)
+
+        with (
+            patch("timetabling.solve.construct", return_value=SimpleNamespace(solution=incumbent)),
+            patch("timetabling.solve._master", side_effect=master_phase),
+        ):
+            result = solve(school, config)
+        self.assertEqual((result.feedback_attempts, result.feedback_improvements), (1, 1))
+        self.assertEqual(result.feedback_status, "requirements_met")
+        self.assertEqual((result.missing_core_requests, result.elective_shortfall), (0, 0))
+        self.assertEqual(evaluate(school, result.solution).violations, ())
+        fall_section, elective, spring_section = result.solution.sections
+        self.assertEqual(fall_section.student_ids, ("S1",))
+        self.assertEqual(spring_section.student_ids, ("S1",))
+        self.assertEqual(elective.student_ids, ("S1",))
+        self.assertNotEqual(fall_section.period, elective.period)
+
+    def test_feedback_discards_trial_losing_a_fulfilled_core(self):
+        school = school_with_requirements()
+        school = replace(school, tables={
+            **school.tables,
+            "students": ({"student_id": "S1"},),
+            "student_semester": tuple(r for r in school.tables["student_semester"] if r["student_id"] == "S1"),
+            "student_wishes": tuple(r for r in school.tables["student_wishes"] if r["student_id"] == "S1"),
+        })
+        master = Solution(
+            (Section("A", 1, "Fall", "T1", "R1", "P1"), Section("B", 2, "Fall", "T2", "R2", "P1")),
+            teacher_blocks=planning(),
+        )
+        config = SolveConfig(master_seconds=5, student_seconds=5, feedback_seconds=5)
+        incumbent, _, _ = _students(school, master, config)
+        student_calls = []
+
+        def student_phase(school, candidate, config, **kwargs):
+            student_calls.append(kwargs)
+            if kwargs:
+                return candidate, "UNKNOWN", False
+            return _students(school, candidate, config)
+
+        with (
+            patch("timetabling.solve.construct", return_value=SimpleNamespace(solution=incumbent)),
+            patch("timetabling.solve._master", return_value=(master, "FEASIBLE")),
+            patch("timetabling.solve._students", side_effect=student_phase),
+        ):
+            result = solve(school, config)
+        self.assertEqual(result.solution, incumbent)
+        self.assertEqual((result.feedback_attempts, result.feedback_improvements), (1, 0))
+        self.assertEqual(result.feedback_status, "student_no_solution")
+        self.assertEqual(student_calls[-1]["preserve_core"], frozenset({("S1", "Fall", "A")}))
+
+    def test_preserved_core_constraints_reject_infeasible_and_timeout_trials(self):
+        school = school_with_requirements()
+        master = Solution(
+            (Section("A", 1, "Fall", "T1", "R1", "P1"), Section("B", 2, "Fall", "T2", "R2", "P2")),
+            teacher_blocks=planning(),
+        )
+        protected = frozenset({("S1", "Fall", "A"), ("S2", "Fall", "A")})
+        result, status, _ = _students(school, master, SolveConfig(), preserve_core=protected)
+        self.assertEqual(status, "INFEASIBLE")
+        self.assertEqual(result, master)
+
+        class NoSolution:
+            def Solve(self, _model):
+                return cp_model.UNKNOWN
+
+            def StatusName(self, _status):
+                return "UNKNOWN"
+
+        with patch("timetabling.solve._solver", return_value=NoSolution()):
+            result, status, _ = _students(school, master, SolveConfig(), preserve_core=protected)
+        self.assertEqual(status, "UNKNOWN")
+        self.assertEqual(result, master)
+
+    def test_feedback_configuration_validation(self):
+        for kwargs in ({"feedback_rounds": -1}, {"feedback_rounds": True}, {"feedback_seconds": 0},
+                       {"feedback_seconds": float("inf")}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                SolveConfig(**kwargs)
+
     def test_master_places_linked_sections_and_moves_planning(self):
         school = school_with_requirements()
         fall = {**school.tables["course_offerings"][0], "link_across_semesters": "A"}

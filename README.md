@@ -16,7 +16,7 @@ Run `python driver.py` to read and validate the demo workbook.
 Run a two-phase solve with:
 
 ```powershell
-python driver.py --solve --master-seconds 60 --student-seconds 30 --seed 0 --workers 8 --output data\solution.json
+python driver.py --solve --master-seconds 60 --student-seconds 30 --feedback-rounds 1 --feedback-seconds 30 --seed 0 --workers 8 --output data\solution.json
 ```
 
 The master phase uses OR-Tools CP-SAT to place sections, linked offerings, and explicit teacher planning blocks.
@@ -27,6 +27,12 @@ fulfilled, then minimum core/elective counts, then wish points. Core requests ar
 making it impossible to return an incomplete schedule. Required counts are treated as minimums; additional
 requested electives can be assigned. Empty periods remain `Any` for counselor review.
 
+When elective requirements remain unmet, the optional feedback phase uses aggregate course-period conflicts to
+try a revised master schedule and student assignment. Previously fulfilled core requests are protected, and only
+a strictly better checked result is retained. It cannot resolve every shortfall, such as a lack of capacity.
+`--feedback-rounds 0` disables this phase; `--feedback-seconds` is a shared budget for all feedback rounds.
+The reported feedback status and counts indicate why it stopped and whether a trial was retained.
+
 The command reports checked violations, missing core requests, requirement shortfalls, unfilled periods, phase
 statuses, satisfaction, and unchecked rules. Exit code 0 means the currently checked constraints and student
 requirements are met; 2 means the returned best-effort schedule is incomplete; 1 indicates an input or dependency
@@ -36,7 +42,8 @@ error. This is not a certificate of full feasibility: grade restrictions, repeat
 unmet requests, teacher blocks, metrics, and solver settings. It will not overwrite an existing file. Treat this
 file as sensitive student data and store it securely; do not commit it. The example uses the Git-ignored data folder.
 
-Time budgets limit solver search and master model construction, not workbook validation or all preprocessing.
+Time budgets limit solver search and master model construction, not workbook validation or all preprocessing;
+individual model-building or evaluation steps can overrun a phase or feedback deadline.
 Increase them when needed; no minimum runtime or solution quality is guaranteed. Phase statuses describe the
 constraint solver's result. If it finds no student assignment within its budget, a deterministic greedy
 assignment is returned instead; the better baseline is retained if the new result is worse. Core-clash estimates

@@ -13,9 +13,11 @@ from timetabling.construct import construct
 from timetabling.evaluation import Evaluation, evaluate
 from timetabling.input import (
     TimetableInput,
+    course_core_types,
     course_repeatability,
     grade_allowed,
     linked_offering_pairs,
+    placeholder_wish,
     require_integer,
     require_text,
 )
@@ -552,6 +554,14 @@ def _students(
         (require_text(row, "student_id"), require_text(row, "semester"), require_text(row, "course")):
         require_integer(row, "wish_priority") for row in tables["student_wishes"]
     }
+    core_types = course_core_types(tables)
+    any_rank, any_weight = placeholder_wish(tables["wishes"])
+    candidate_ranks = dict(requests)
+    if any_weight > 0:
+        for student in students:
+            for (semester, course), is_core in core_types.items():
+                if not is_core:
+                    candidate_ranks.setdefault((student, semester, course), any_rank)
     sections_by_course: dict[tuple[str, str], list[int]] = defaultdict(list)
     repeatable = course_repeatability(offerings)
     for index, section in enumerate(master.sections):
@@ -574,7 +584,7 @@ def _students(
     section_indices = {section.section_id: index for index, section in enumerate(master.sections)}
     components = linked_section_components(offerings, master.sections)
     placed = {index for indices in sections_by_course.values() for index in indices}
-    for key in requests:
+    for key in candidate_ranks:
         student, semester, course = key
         for index in sections_by_course[(semester, course)]:
             component = components.get(master.sections[index].section_id)
@@ -595,7 +605,7 @@ def _students(
             group_slots = {(master.sections[item].semester, master.sections[item].period) for item in indices}
             if len(group_slots) != len(indices) or len({entry[0] for entry in entries}) != len(entries):
                 continue
-            if any(request not in requests for request, _ in entries):
+            if any(request not in candidate_ranks for request, _ in entries):
                 continue
             if any(not grade_allowed(student_rows[student], offerings[master.sections[item].offering_id])
                    for _, item in entries):
@@ -614,7 +624,7 @@ def _students(
                 groups_by_request[request].append(group_number)
                 by_slot[(student, section.semester, section.period)].append(variable)
                 by_section[item].append(variable)
-                rank = requests[request]
+                rank = candidate_ranks[request]
                 by_requirement[(student, section.semester, rank == 0)].append(variable)
     for choices in by_student_course.values():
         model.AddAtMostOne(choices)
@@ -640,62 +650,68 @@ def _students(
             deficit = model.NewIntVar(0, count, f"deficit_{len(deficits)}")
             model.Add(deficit >= count - sum(by_requirement.get((*key, core), ())))
             deficits.append((deficit, key, core, count))
-    if sum(abs(weights[requests[key]]) for _, key, _ in variables) >= 2**62:
+    if sum(abs(weights[candidate_ranks[key]]) for _, key, _ in variables) >= 2**62:
         raise ValueError("Student preference weights exceed the supported optimization range")
-    greedy: set[tuple[tuple[str, str, str], int]] = set()
-    greedy_slots: set[tuple[str, str, str]] = set()
-    greedy_counts: Counter[int] = Counter()
-    greedy_fulfilled: set[tuple[str, str, str]] = set()
-    greedy_courses: set[tuple[str, str]] = set()
-    greedy_groups: set[int] = set()
+    ordered_requests = sorted(
+        candidate_ranks,
+        key=lambda item: (candidate_ranks[item] != 0, item not in requests, candidate_ranks[item], item),
+    )
 
-    def choose(key: tuple[str, str, str]) -> bool:
-        candidates = [
-            number for number in groups_by_request[key]
-            if number not in greedy_groups and all(
-                (repeatable[request[2]] or (request[0], request[2]) not in greedy_courses)
-                and (request[0], request[1], master.sections[index].period) not in greedy_slots
-                and master.sections[index].room is not None
-                and greedy_counts[index] < capacity[rooms[master.sections[index].room]]
-                for request, index in groups[number][1]
-            )
-        ]
-        if not candidates:
-            return False
-        number = min(candidates, key=lambda item: (sum(greedy_counts[index] for _, index in groups[item][1]), item))
-        greedy_groups.add(number)
-        for request, index in groups[number][1]:
-            greedy.add((request, index))
-            greedy_fulfilled.add(request)
-            if not repeatable[request[2]]:
-                greedy_courses.add((request[0], request[2]))
-            greedy_counts[index] += 1
-            period = master.sections[index].period
-            assert period is not None
-            greedy_slots.add((request[0], request[1], period))
-        return True
+    def complete(assignments: set[tuple[tuple[str, str, str], int]]) -> set[tuple[tuple[str, str, str], int]]:
+        filled = set(assignments)
+        slots = {(key[0], key[1], master.sections[index].period) for key, index in filled}
+        counts = Counter(index for _, index in filled)
+        fulfilled = {key for key, _ in filled}
+        courses = {(key[0], key[2]) for key, _ in filled if not repeatable[key[2]]}
+        selected_groups = {number for number, (_, entries) in enumerate(groups) if entries[0] in filled}
 
-    ordered_requests = sorted(requests, key=lambda item: (requests[item] != 0, requests[item], item))
-    for key in ordered_requests:
-        if key not in greedy_fulfilled:
-            choose(key)
-    for key in ordered_requests:
-        if key[2] in repeatable and repeatable[key[2]]:
-            while choose(key):
-                pass
+        def choose(key: tuple[str, str, str]) -> bool:
+            candidates = [
+                number for number in groups_by_request[key]
+                if number not in selected_groups and all(
+                    (repeatable[request[2]] or (request[0], request[2]) not in courses)
+                    and (request[0], request[1], master.sections[index].period) not in slots
+                    and master.sections[index].room is not None
+                    and counts[index] < capacity[rooms[master.sections[index].room]]
+                    for request, index in groups[number][1]
+                )
+            ]
+            if not candidates:
+                return False
+            number = min(candidates, key=lambda item: (sum(counts[index] for _, index in groups[item][1]), item))
+            selected_groups.add(number)
+            for request, index in groups[number][1]:
+                filled.add((request, index))
+                fulfilled.add(request)
+                if not repeatable[request[2]]:
+                    courses.add((request[0], request[2]))
+                counts[index] += 1
+                slots.add((request[0], request[1], master.sections[index].period))
+            return True
+
+        for key in ordered_requests:
+            if key not in fulfilled:
+                choose(key)
+        for key in ordered_requests:
+            if repeatable.get(key[2], False):
+                while choose(key):
+                    pass
+        return filled
+
+    greedy = complete(set())
     def quality(assignments: set[tuple[tuple[str, str, str], int]]) -> tuple[int, int, int]:
-        counts = Counter((key[0], key[1], requests[key] == 0) for key, _ in assignments)
+        counts = Counter((key[0], key[1], candidate_ranks[key] == 0) for key, _ in assignments)
         shortfall = sum(max(0, count - counts[(*key, core)]) for _, key, core, count in deficits)
         return (
-            len({key for key, _ in assignments if requests[key] == 0}),
+            len({key for key, _ in assignments if candidate_ranks[key] == 0}),
             -shortfall,
-            sum(weights[requests[key]] for key, _ in assignments),
+            sum(weights[candidate_ranks[key]] for key, _ in assignments),
         )
 
     def hint(assignments: set[tuple[tuple[str, str, str], int]]) -> None:
         model.ClearHints()
         fulfilled = {key for key, _ in assignments}
-        counts = Counter((key[0], key[1], requests[key] == 0) for key, _ in assignments)
+        counts = Counter((key[0], key[1], candidate_ranks[key] == 0) for key, _ in assignments)
         for variable, entries in groups:
             model.AddHint(variable, int(entries[0] in assignments))
         for variable, key in core_vars:
@@ -705,13 +721,13 @@ def _students(
 
     core_objective = sum(variable for variable, _ in core_vars)
     deficit_objective = sum(item[0] for item in deficits)
-    wish_objective = sum(weights[requests[key]] * variable for variable, key, _ in variables)
+    wish_objective = sum(weights[candidate_ranks[key]] * variable for variable, key, _ in variables)
     objectives = (
         ("core_requests", True, core_objective),
         ("requirement_shortfall", False, deficit_objective),
         ("wish_points", True, wish_objective),
     )
-    incumbent = greedy if preserve_core.issubset(greedy_fulfilled) else None
+    incumbent = greedy if preserve_core.issubset({key for key, _ in greedy}) else None
     used_greedy = incumbent is not None
     found_solver_solution = False
     statuses: list[str] = []
@@ -759,6 +775,9 @@ def _students(
             if found:
                 found_solver_solution = True
                 selected = {(key, item) for variable, key, item in variables if solver.Value(variable)}
+                completed = complete(selected)
+                if quality(completed) > quality(selected):
+                    selected = completed
                 if incumbent is None or quality(selected) >= quality(incumbent):
                     incumbent = selected
                     used_greedy = False
@@ -1045,7 +1064,10 @@ def solve(school: TimetableInput, config: SolveConfig | None = None) -> SolveRes
                 -(average if average is not None else 0),
             ) if config.joint_fairness else ()
             any_periods = (len(candidate.unfilled_periods),) if config.joint_fairness else ()
-            return (len(candidate_assessment.violations), missing, core, *fairness, elective, *any_periods, -total)
+            return (
+                len(candidate_assessment.violations), missing, core, *fairness, elective, *any_periods,
+                -candidate_assessment.earned_points, -total,
+            )
 
         deadline = monotonic() + config.joint_seconds
         rounds = config.joint_rounds if config.joint_courses else 1

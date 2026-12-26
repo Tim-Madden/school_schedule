@@ -14,6 +14,7 @@ def school():
                 {
                     "offering_id": 1,
                     "course": "Math",
+                    "subject": "Core",
                     "same_grade_only": False,
                     "grade_level": None,
                     "is_repeatable": False,
@@ -26,6 +27,7 @@ def school():
                 {
                     "offering_id": 2,
                     "course": "Math",
+                    "subject": "Core",
                     "same_grade_only": False,
                     "grade_level": None,
                     "is_repeatable": False,
@@ -37,6 +39,7 @@ def school():
                 },
             ),
             "rooms": ({"room": "R1", "room_type": "Class"}, {"room": "R2", "room_type": "Class"}),
+            "subjects": ({"subject": "Core", "is_core": True},),
             "room_types": ({"room_type": "Class", "seats_max": 2},),
             "teachers": ({"teacher": "T1", "sections_max": 3}, {"teacher": "T2", "sections_max": 3}),
             "students": ({"student_id": "S1"}, {"student_id": "S2"}, {"student_id": "S3"}),
@@ -64,7 +67,10 @@ def school():
                 for student in ("S1", "S2", "S3")
                 for semester in ("Fall", "Spring")
             ),
-            "wishes": ({"wish_priority": 0, "weight": 12},),
+            "wishes": (
+                {"wish_priority": 0, "wish_description": "Core", "weight": 12},
+                {"wish_priority": 99, "wish_description": "Any", "weight": 1},
+            ),
         },
     )
 

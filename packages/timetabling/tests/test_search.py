@@ -45,6 +45,24 @@ def fixture():
 
 
 class SearchTests(unittest.TestCase):
+    def test_search_proposes_unrequested_elective(self):
+        school, initial = fixture()
+        school = replace(school, tables={
+            **school.tables,
+            "student_wishes": tuple(row for row in school.tables["student_wishes"] if row["course"] != "B"),
+        })
+        state = TimetableState(school, initial)
+        rng = Mock()
+        rng.choice.side_effect = ("B", "S1")
+        rng.randrange.side_effect = (3, 0)
+        token = _SearchData(school, initial).propose(state, rng)
+        self.assertIsNotNone(token)
+        self.assertEqual(state.section("B").student_ids, ("S1",))
+        self.assertEqual(state.evaluation.earned_points, 13)
+        self.assertEqual(state.evaluation, evaluate(school, state.solution))
+        state.undo(token)
+        self.assertEqual(state.solution, initial)
+
     def test_search_can_add_a_second_repeatable_section(self):
         school, initial = fixture()
         a, b = school.tables["course_offerings"]

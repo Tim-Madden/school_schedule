@@ -14,6 +14,7 @@ def small_school():
                 {
                     "offering_id": 1,
                     "course": "A",
+                    "subject": "Core",
                     "same_grade_only": False,
                     "grade_level": None,
                     "is_repeatable": False,
@@ -27,6 +28,7 @@ def small_school():
                 {
                     "offering_id": 2,
                     "course": "B",
+                    "subject": "Elective",
                     "same_grade_only": False,
                     "grade_level": None,
                     "is_repeatable": False,
@@ -39,6 +41,7 @@ def small_school():
                 },
             ),
             "rooms": ({"room": "R1", "room_type": "Class"}, {"room": "R2", "room_type": "Class"}),
+            "subjects": ({"subject": "Core", "is_core": True}, {"subject": "Elective", "is_core": False}),
             "room_types": ({"room_type": "Class", "seats_max": 1},),
             "teachers": ({"teacher": "T1", "sections_max": 1}, {"teacher": "T2", "sections_max": 1}),
             "students": ({"student_id": "S1"}, {"student_id": "S2"}),
@@ -71,8 +74,9 @@ def small_school():
                 {"student_id": "S2", "semester": "Fall", "course": "A", "wish_priority": 0},
             ),
             "wishes": (
-                {"wish_priority": 0, "weight": 12, "wish_probability": 1.0},
-                {"wish_priority": 1, "weight": 3, "wish_probability": 1.0},
+                {"wish_priority": 0, "wish_description": "Core", "weight": 12, "wish_probability": 1.0},
+                {"wish_priority": 1, "wish_description": "First", "weight": 3, "wish_probability": 1.0},
+                {"wish_priority": 99, "wish_description": "Any", "weight": 1, "wish_probability": 0.0},
             ),
         },
     )
@@ -96,7 +100,8 @@ class ConstructorTests(unittest.TestCase):
 
     def test_zero_probability_does_not_inflate_conflict_volume(self):
         school = small_school()
-        wishes = (school.tables["wishes"][0], {**school.tables["wishes"][1], "wish_probability": 0.0})
+        wishes = (school.tables["wishes"][0], {**school.tables["wishes"][1], "wish_probability": 0.0},
+                  school.tables["wishes"][2])
         school = replace(school, tables={**school.tables, "wishes": wishes})
         result = construct(school)
         first, second = result.solution.sections
@@ -152,10 +157,10 @@ class ConstructorTests(unittest.TestCase):
         )
         result = evaluate(school, solution)
         self.assertTrue(
-            {"teacher_ineligible", "room_ineligible", "unrequested_course", "teacher_workload"}
+            {"teacher_ineligible", "room_ineligible", "teacher_workload"}
             <= {issue.code for issue in result.violations}
         )
-        self.assertEqual(result.earned_points, 24)
+        self.assertEqual(result.earned_points, 25)
 
     def test_handles_210_students_and_seven_periods(self):
         school = small_school()

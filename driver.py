@@ -1,13 +1,13 @@
 from time import perf_counter
 
 
-def test_input_model():
+def test_input_model(workbook_bytes=None):
     from schedule_validator import validate_workbook
 
     import config
 
     workbook = config.RAW_SCHOOL_DIR / "Demo One Year.xlsx"
-    return validate_workbook(workbook.read_bytes())
+    return validate_workbook(workbook.read_bytes() if workbook_bytes is None else workbook_bytes)
 
 
 if __name__ == "__main__":
@@ -42,7 +42,9 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, help="Write the complete solution to a new JSON file.")
     args = parser.parse_args()
     config.setup_logging(config.PROGRESS)  # logging.DEBUG
-    report = test_input_model()
+    workbook_path = config.RAW_SCHOOL_DIR / "Demo One Year.xlsx"
+    workbook_bytes = workbook_path.read_bytes()
+    report = test_input_model(workbook_bytes)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     if not report.ok:
@@ -54,6 +56,7 @@ if __name__ == "__main__":
         if not report.ok:
             raise SystemExit(1)
         from timetabling import SolveConfig, from_report, report_satisfaction, solve
+        from timetabling.archive import archive_run
 
         try:
             solve_config = SolveConfig(
@@ -72,6 +75,17 @@ if __name__ == "__main__":
                 raise
             print(r"OR-Tools is missing; run: python -m pip install -e packages\timetabling", file=sys.stderr)
             raise SystemExit(1) from exc
+        summary = report_satisfaction(school, result.solution)
+        try:
+            archive = archive_run(
+                config.DATA_DIR / "runs", school, result, summary, solve_config,
+                workbook=workbook_bytes, workbook_name=workbook_path.name,
+                school_name=config.SCHOOL_ID, school_year=config.SCHOOL_YEAR,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"Could not archive solve: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(f"Run archived to {archive}")
         if args.output is not None:
             output = {
                 **asdict(result),
@@ -112,7 +126,7 @@ if __name__ == "__main__":
         print(f"Core requirement shortfall: {result.core_shortfall}")
         print(f"Elective requirement shortfall: {result.elective_shortfall}")
         print(f"Unfilled Any periods: {len(result.solution.unfilled_periods)}")
-        print(report_satisfaction(school, result.solution).to_text())
+        print(summary.to_text())
         if result.timings is not None:
             timings = result.timings
             print("Solver wall-clock time:")

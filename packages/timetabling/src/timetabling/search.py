@@ -10,7 +10,14 @@ from time import monotonic
 from typing import Literal
 
 from timetabling.evaluation import Evaluation
-from timetabling.input import TimetableInput, course_repeatability, require_integer, require_text
+from timetabling.input import (
+    TimetableInput,
+    course_core_types,
+    course_repeatability,
+    placeholder_wish,
+    require_integer,
+    require_text,
+)
 from timetabling.models import Section, Solution
 from timetabling.moves import TimetableState, _Undo
 
@@ -70,6 +77,9 @@ class _SearchData:
         tables = school.tables
         self.offerings = {require_integer(row, "offering_id"): row for row in tables["course_offerings"]}
         self.repeatable = course_repeatability(self.offerings)
+        self.core_types = course_core_types(tables)
+        _, self.placeholder_weight = placeholder_wish(tables["wishes"])
+        self.students = tuple(require_text(row, "student_id") for row in tables["students"])
         self.periods = tuple(require_text(row, "period") for row in tables["periods"])
         self.rooms = tuple(require_text(row, "room") for row in tables["rooms"])
         self.teachers = {require_text(row, "teacher") for row in tables["teachers"]}
@@ -155,12 +165,24 @@ class _SearchData:
                     and (section.period, section.room) != (other.period, other.room)
                 ):
                     return state.swap_sections(section.section_id, other.section_id)
-            elif choice == 3 and self.requests:
-                student, semester, course = rng.choice(self.requests)
-                candidates = self.by_course.get((semester, course), ())
-                if not candidates:
-                    continue
-                target = state.section(rng.choice(candidates))
+            elif choice == 3 and (self.requests or (self.placeholder_weight > 0 and self.students)):
+                use_placeholder = self.placeholder_weight > 0 and bool(self.students) and (
+                    not self.requests or rng.randrange(2) == 0
+                )
+                if use_placeholder:
+                    offering = self.offerings.get(section.offering_id)
+                    if offering is None or require_text(offering, "semester") != section.semester:
+                        continue
+                    semester, course = section.semester, require_text(offering, "course")
+                    if self.core_types[(semester, course)]:
+                        continue
+                    student, target = rng.choice(self.students), section
+                else:
+                    student, semester, course = rng.choice(self.requests)
+                    candidates = self.by_course.get((semester, course), ())
+                    if not candidates:
+                        continue
+                    target = state.section(rng.choice(candidates))
                 if not self.placed(target):
                     continue
                 enrolled = state.student_sections(student, semester)

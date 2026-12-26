@@ -22,14 +22,17 @@ python driver.py --solve --master-seconds 60 --student-seconds 30 --feedback-rou
 The master phase uses OR-Tools CP-SAT to place sections, linked offerings, and explicit teacher planning blocks.
 It first minimizes unplaced sections and linked-offering mismatches, then uses remaining master time to reduce
 potential core-course clashes. It assigns optional Admin blocks wherever free. The student phase assigns
-requested courses subject to period and room-capacity limits, prioritizing the number of priority-0 core requests
+requested courses and eligible unrequested electives subject to hard constraints, prioritizing the number of priority-0 core requests
 fulfilled, then minimum core/elective counts, then wish points. These are separate optimization stages, with
-per-stage status and bounds. Each later stage preserves at least the best core-request count already found; the
+per-stage status and bounds. A feasible student assignment may be greedily completed with additional eligible
+classes before the next stage. Each later stage preserves at least the best core-request count already found; the
 wish stage also preserves the best combined requirement shortfall. If a stage times out without proving optimality,
 later results and bounds are conditional on that incumbent and do not prove the overall priorities optimal.
 Core requests are highly prioritized rather than making it impossible to return an incomplete schedule. Required
-counts are treated as minimums; additional requested electives can be assigned. Empty periods remain `Any` for
-counselor review.
+counts are treated as minimums; additional electives can be assigned. An unrequested elective uses the positive
+weight from the `Any` row of the Wishes lookup as its optimization incentive. It fills a class slot but earns
+zero elective satisfaction points. A zero or negative `Any` weight disables automatic placeholder assignments.
+Remaining empty periods are recorded separately as `Any` for counselor review.
 
 When core requests or student requirements remain unmet, the optional feedback phase uses aggregate course-period
 conflicts to try a revised master schedule and student assignment. It targets missing core requests first when
@@ -42,9 +45,10 @@ The reported feedback status and counts indicate why it stopped and whether a tr
 The joint phase models section placements and actual student assignments together. After placement, it
 prioritizes fulfilled core requests and core shortfalls. It then maximizes the lowest annual student elective
 satisfaction, minimizes the number at or below the previous minimum, and maximizes mean annual student
-satisfaction. It next minimizes elective shortfalls and `Any` periods and, as a final tie-breaker, maximizes an equal-weight sum of
-aggregate elective and overall teacher satisfaction, truncated to hundredths of a percentage point. Students
-without an elective ideal are excluded from the fairness objectives. Existing fulfilled core requests are
+satisfaction. It next minimizes elective shortfalls and empty periods, maximizes wish points including placeholder
+incentives, and, as a final tie-breaker, maximizes an equal-weight sum of aggregate elective and overall teacher
+satisfaction, truncated to hundredths of a percentage point. Students without an elective ideal have a zero
+fairness score. Existing fulfilled core requests are
 protected; linked student enrollments remain together. A trial is retained only if it improves these priorities.
 `--joint-balanced-only` selects the previous aggregate-only policy for comparison.
 
@@ -83,6 +87,28 @@ requirements are met and Any records are consistent; 2 means the returned best-e
 unmet requests, teacher blocks, metrics, and solver settings. It will not overwrite an existing file. Treat this
 file as sensitive student data and store it securely; do not commit it. The example uses the Git-ignored data folder.
 
+Every completed `driver.py --solve` run is also saved automatically under `data\runs`. Input groups and run
+folders start with UTC timestamps, so their names sort chronologically. A group contains `input.xlsx`,
+`input-model.json`, and `input-metadata.json`; each run contains:
+
+```text
+settings.json        solver settings
+master.json          sections, placements, and teacher blocks
+sectioning.json      student IDs by section, unmet requests, and unfilled periods
+summary.json         satisfaction percentages and annual elective histogram
+summary.txt          readable executive summary and histogram
+run-metadata.json    statuses, checked violations, timings, input hashes, and versions
+```
+
+Runs for the same school name, school year, and exact validated input-model hash share a group. The model hash
+is SHA-256 of the stored `input-model.json` bytes; table row order is preserved, so it is an exact snapshot
+comparison, not a test of mathematical equivalence. If different workbook bytes validate to the same model,
+the group's `input.xlsx` remains the first workbook and each run records its own source workbook hash.
+Run metadata also records the solver source hash; the installed package version is `null` when unavailable.
+Directories are published only after their files have been written; an archive error is reported as an error.
+The archive contains sensitive student data. `data\` is Git-ignored, but access and backups must still be secured.
+The Python `solve()` API does not write files automatically.
+
 Time budgets limit solver search and master model construction, not workbook validation or all preprocessing;
 individual model-building or evaluation steps can overrun a phase or feedback deadline.
 Wall-clock timings report baseline construction, the initial master and student phases, feedback, joint
@@ -94,14 +120,14 @@ Increase them when needed; no minimum runtime or solution quality is guaranteed.
 constraint solver's result. If it finds no student assignment within its budget, a deterministic greedy
 assignment is returned instead; the better baseline is retained if the new result is worse. Core-clash estimates
 group students with identical core requests, while student assignments use sparse eligible student-section pairs.
-Linked sections share an enrollment decision: a student must request every linked semester and is assigned to
-matching sections together, or to none of them.
-Students may enroll only in requested courses. A course restricts enrollment by grade only when
+Linked sections share an enrollment decision: a student must be eligible for every linked semester and is assigned
+to matching sections together, or to none of them. Unrequested core courses are not assigned automatically.
+A course restricts enrollment by grade only when
 `same_grade_only` is true and the course specifies a grade. A non-repeatable course may be taken once per year;
 a linked semester sequence counts as one enrollment. Requested repeatable courses can be taken in multiple
 sections, including in the same semester. Each such section earns its wish points and counts toward the
 corresponding requirement. Section minimums and maximums govern school-wide offerings, not per-student repeat caps.
-Unrequested fillers are not assigned automatically; counselors can address `Any` periods.
+The deterministic construction baseline assigns requested courses only; optimization may add placeholders.
 With multiple workers, a fixed seed does not guarantee identical results. The Python API provides the same result:
 
 ```python
@@ -209,9 +235,9 @@ print(report.to_text())
 
 The report also exposes structured values, including `annual_choices` for a UI. Each group lists its sorted annual
 choice descriptions, student count, percentage of all students, and average annual elective satisfaction.
-Only the six largest groups are shown separately; remaining groups are combined as Other. Students with no
-required annual electives remain in the population, but are excluded from the group averages, minimum, and
-population standard deviation. Those statistics are N/A when no students have an elective requirement.
+Only the six largest groups are shown separately; remaining groups are combined as Other. Like the older solver,
+students with no elective ideal receive a zero annual score and remain in the group averages, minimum, and
+population standard deviation.
 The standard deviation is displayed with a percent sign and measures the spread of students' satisfaction
 percentages, not a relative percentage change.
 
@@ -223,10 +249,11 @@ sections earn no course or room points. The report uses explicit blocks and reje
 them; it does not treat an empty period as Planning or Admin. These reporting points do not change the search
 objective.
 
-Core satisfaction is the share of priority-0 requests fulfilled. Elective satisfaction is earned elective wish
-weight divided by the sum of the highest-ranked elective weights for each student-semester's required elective
-count. It includes assigned requested electives beyond that count, so a percentage can exceed 100%; unusual
-weight orderings can also produce this result. Repeated sections of a requested repeatable elective each earn
+Core satisfaction is the share of priority-0 requests fulfilled. As in the older solver, each semester's elective
+ideal sums the highest elective weights for the larger of the number of assigned electives and the number of
+elective requests. The request count alone is capped at seven minus that semester's core requests. The annual score divides earned requested
+elective points by the sum of semester ideals. Placeholder classes add to the assigned count but earn no points.
+Repeated sections of a requested repeatable elective each earn
 points and appear in the annual choice histogram; core satisfaction still counts distinct core requests.
-A required elective count must have a positive ideal point total. The report includes the evaluator's violations,
+The report includes the evaluator's violations,
 Any record inconsistencies, and unchecked rules: a high percentage does not mean that a schedule is complete.

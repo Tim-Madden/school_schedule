@@ -161,7 +161,10 @@ class TimetableState:
         return {
             (student, section.semester, course)
             for student in section.student_ids
-            if student in context.students and (student, section.semester, course) in context.requests
+            if student in context.students and (
+                (student, section.semester, course) in context.requests
+                or not context.core_types[(section.semester, course)]
+            )
         }
 
     def _index(self, section: Section, add: bool) -> None:
@@ -185,7 +188,7 @@ class TimetableState:
         for key in self._scored_requests(section):
             previous = self._request_counts[key]
             self._request_counts[key] += 1 if add else -1
-            weight = self._context.wish_points[self._context.requests[key]]
+            weight = self._context.wish_points[self._context.requests.get(key, self._context.any_priority)]
             if add and (previous == 0 or self._context.repeatable[key[2]]):
                 self._points += weight
             elif not add and (previous == 1 or self._context.repeatable[key[2]]):
@@ -392,9 +395,12 @@ class TimetableState:
             or require_text(first, "semester") != source.semester
             or require_text(second, "semester") != target.semester
             or require_text(first, "course") != require_text(second, "course")
-            or (student, source.semester, require_text(first, "course")) not in self._context.requests
+            or (
+                (student, source.semester, require_text(first, "course")) not in self._context.requests
+                and self._context.core_types[(source.semester, require_text(first, "course"))]
+            )
         ):
-            raise ValueError("Reassignment requires sections of the same requested course")
+            raise ValueError("Reassignment requires sections of the same eligible course")
         if (
             target.period not in self._context.periods
             or target.teacher not in self._context.teacher_limits
@@ -417,9 +423,12 @@ class TimetableState:
             student not in self._context.students
             or offering is None
             or require_text(offering, "semester") != target.semester
-            or (student, target.semester, require_text(offering, "course")) not in self._context.requests
+            or (
+                (student, target.semester, require_text(offering, "course")) not in self._context.requests
+                and self._context.core_types[(target.semester, require_text(offering, "course"))]
+            )
         ):
-            raise ValueError("Student must have requested the target course in this semester")
+            raise ValueError("Student must have requested a core target course in this semester")
         if (
             target.period not in self._context.periods
             or target.teacher not in self._context.teacher_limits

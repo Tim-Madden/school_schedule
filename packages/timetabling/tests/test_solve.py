@@ -96,6 +96,165 @@ def neighborhood_school():
 
 
 class SolveTests(unittest.TestCase):
+    def test_placeholder_weight_comes_from_any_lookup(self):
+        school = school_with_requirements()
+        school = replace(school, tables={
+            **school.tables,
+            "student_wishes": (
+                {"student_id": "S1", "semester": "Fall", "course": "B", "wish_priority": 1},
+            ),
+            "student_semester": tuple(
+                {"student_id": student, "semester": semester, "core_count": 0,
+                 "elective_count": int(semester == "Fall")}
+                for student in ("S1", "S2") for semester in ("Fall", "Spring")
+            ),
+        })
+        master = Solution((Section("B", 2, "Fall", "T2", "R2", "P2"),), teacher_blocks=planning())
+        assigned, _, _ = _students(school, master, SolveConfig(student_seconds=5, workers=1))
+        self.assertEqual(assigned.sections[0].student_ids, ("S1",))
+        wishes = tuple(
+            {**row, "weight": 7} if row["wish_description"] == "Any" else row
+            for row in school.tables["wishes"]
+        )
+        assigned, _, _ = _students(
+            replace(school, tables={**school.tables, "wishes": wishes}), master,
+            SolveConfig(student_seconds=5, workers=1),
+        )
+        self.assertEqual(assigned.sections[0].student_ids, ("S2",))
+
+    def test_placeholder_respects_grade_restrictions(self):
+        school = school_with_requirements()
+        a, b = school.tables["course_offerings"]
+        school = replace(school, tables={
+            **school.tables,
+            "students": ({"student_id": "S1", "grade_level": "10"}, {"student_id": "S2", "grade_level": "9"}),
+            "course_offerings": (a, {**b, "same_grade_only": True, "grade_level": "9"}),
+            "student_wishes": (
+                {"student_id": "S1", "semester": "Fall", "course": "B", "wish_priority": 1},
+            ),
+            "student_semester": tuple(
+                {"student_id": student, "semester": semester, "core_count": 0,
+                 "elective_count": int(semester == "Fall")}
+                for student in ("S1", "S2") for semester in ("Fall", "Spring")
+            ),
+        })
+        master = Solution((Section("B", 2, "Fall", "T2", "R2", "P2"),), teacher_blocks=planning())
+        assigned, _, _ = _students(school, master, SolveConfig(student_seconds=5, workers=1))
+        self.assertEqual(assigned.sections[0].student_ids, ("S2",))
+        self.assertNotIn("student_grade_restricted", {v.code for v in evaluate(school, assigned).violations})
+
+    def test_linked_unrequested_elective_is_filled_in_both_semesters(self):
+        school = school_with_requirements()
+        elective = {**school.tables["course_offerings"][1], "link_across_semesters": "B"}
+        spring = {**elective, "offering_id": 3, "semester": "Spring"}
+        school = replace(school, tables={
+            **school.tables,
+            "students": ({"student_id": "S1"},),
+            "student_wishes": (),
+            "student_semester": tuple(
+                {"student_id": "S1", "semester": semester, "core_count": 0, "elective_count": 1}
+                for semester in ("Fall", "Spring")
+            ),
+            "course_offerings": (elective, spring),
+        })
+        master = Solution((
+            Section("Fall", 2, "Fall", "T2", "R2", "P2"),
+            Section("Spring", 3, "Spring", "T2", "R2", "P2"),
+        ), teacher_blocks=planning())
+        assigned, _, _ = _students(school, master, SolveConfig(student_seconds=5, workers=1))
+        self.assertEqual([section.student_ids for section in assigned.sections], [("S1",), ("S1",)])
+        self.assertEqual(evaluate(school, assigned).violations, ())
+        self.assertEqual(evaluate(school, assigned).requirements.elective_shortfall, 0)
+
+    def test_joint_retains_existing_students_and_adds_placeholder(self):
+        school = neighborhood_school()
+        school = replace(school, tables={
+            **school.tables,
+            "student_wishes": tuple(
+                row for row in school.tables["student_wishes"]
+                if not (row["student_id"] == "S2" and row["course"] == "B")
+            ),
+        })
+        initial = Solution((
+            Section("A", 1, "Fall", "T1", "R1", "P1", ("S1", "S2")),
+            Section("B", 2, "Fall", "T2", "R2", "P2", ("S1",)),
+        ), teacher_blocks=planning())
+        phases = []
+        improved, status = _master(
+            school, initial, SolveConfig(master_seconds=10, workers=1), joint_phases=phases,
+            joint_courses=frozenset({("Fall", "B")}), joint_students=frozenset({"S2"}),
+        )
+        self.assertIn(status, ("OPTIMAL", "FEASIBLE"))
+        self.assertEqual(set(improved.sections[1].student_ids), {"S1", "S2"})
+        report = report_satisfaction(school, improved)
+        self.assertEqual(report.evaluation.violations, ())
+        self.assertEqual(report.evaluation.requirements.elective_shortfall, 0)
+        self.assertEqual(report.elective.earned, 3)
+        self.assertEqual(report.elective.ideal, 6)
+
+    def test_joint_retains_frozen_placeholder_when_any_weight_is_zero(self):
+        school = neighborhood_school()
+        school = replace(school, tables={
+            **school.tables,
+            "student_wishes": tuple(
+                row for row in school.tables["student_wishes"]
+                if not (row["student_id"] == "S2" and row["course"] == "B")
+            ),
+            "wishes": tuple(
+                {**row, "weight": 0} if row["wish_description"] == "Any" else row
+                for row in school.tables["wishes"]
+            ),
+        })
+        initial = Solution((
+            Section("A", 1, "Fall", "T1", "R1", "P1", ("S1", "S2")),
+            Section("B", 2, "Fall", "T2", "R2", "P2", ("S2",)),
+        ), teacher_blocks=planning())
+        phases = []
+        improved, status = _master(
+            school, initial, SolveConfig(master_seconds=10, workers=1), joint_phases=phases,
+            joint_courses=frozenset({("Fall", "B")}), joint_students=frozenset({"S1"}),
+        )
+        self.assertIn(status, ("OPTIMAL", "FEASIBLE"))
+        self.assertEqual(set(improved.sections[1].student_ids), {"S1", "S2"})
+        self.assertEqual(evaluate(school, improved).violations, ())
+
+    def test_joint_fairness_uses_denominator_after_extra_placeholder(self):
+        school = neighborhood_school()
+        school = replace(school, tables={
+            **school.tables,
+            "students": ({"student_id": "S1"},),
+            "student_semester": tuple(
+                row for row in school.tables["student_semester"] if row["student_id"] == "S1"
+            ),
+            "student_wishes": tuple(
+                row for row in school.tables["student_wishes"] if row["student_id"] == "S1"
+            ),
+        })
+        a, b = school.tables["course_offerings"]
+        filler = {**b, "offering_id": 3, "course": "C"}
+        school = replace(school, tables={
+            **school.tables, "course_offerings": (a, b, filler),
+            "teacher_course_preferences": school.tables["teacher_course_preferences"] + (
+                {"teacher": "T2", "course": "C", "teacher_course_score": 0, "preference_description": "Neutral"},
+            ),
+            "teacher_room_preferences": school.tables["teacher_room_preferences"] + (
+                {"teacher": "T2", "course": "C", "room": "R2", "room_score": 0, "preference_description": "Neutral"},
+            ),
+            "teachers": tuple({**row, "sections_max": 2} for row in school.tables["teachers"]),
+        })
+        initial = Solution((
+            Section("A", 1, "Fall", "T1", "R1", "P1", ("S1",)),
+            Section("B", 2, "Fall", "T2", "R2", "P2", ("S1",)),
+            Section("C", 3, "Fall", "T2", "R2", "P3"),
+        ), teacher_blocks=planning())
+        result, status = _master(
+            school, initial, SolveConfig(master_seconds=10, workers=1), joint_phases=[],
+            joint_courses=frozenset(),
+        )
+        self.assertIn(status, ("OPTIMAL", "FEASIBLE"))
+        self.assertEqual(result.sections[2].student_ids, ())
+        self.assertEqual(report_satisfaction(school, result).lowest_student_elective_percent, 100)
+
     def test_fairness_breaks_bottom_ties_even_when_mean_falls(self):
         from timetabling.joint import select_student_neighborhood
 
@@ -113,15 +272,16 @@ class SolveTests(unittest.TestCase):
             "student_wishes": tuple(
                 {"student_id": student, "semester": "Fall", "course": course, "wish_priority": priority}
                 for student, course, priority in (
-                    ("S1", "A", 1), ("S1", "B", 3), ("S2", "A", 2), ("S2", "B", 4), ("S3", "C", 4),
+                    ("S1", "A", 1), ("S1", "B", 3), ("S2", "A", 2), ("S2", "B", 4),
+                    ("S3", "A", 3), ("S3", "C", 4),
                 )
             ),
             "wishes": tuple(
                 {"wish_priority": rank, "weight": weight, "wish_probability": 1.0,
                  "wish_description": str(rank)}
                 for rank, weight in ((0, 100), (1, 12), (2, 10), (3, 5), (4, 4))
-            ),
-            "course_offerings": (a, b, c),
+            ) + ({"wish_priority": 99, "wish_description": "Any", "weight": 1, "wish_probability": 0.0},),
+            "course_offerings": ({**a, "subject": "Elective"}, b, c),
             "room_types": ({"room_type": "Class", "seats_max": 1},),
             "rooms": school.tables["rooms"] + ({"room": "R3", "room_type": "Class"},),
             "teachers": school.tables["teachers"] + ({"teacher": "T3", "sections_max": 1},),
@@ -281,7 +441,7 @@ class SolveTests(unittest.TestCase):
         self.assertEqual(evaluate(school, result).violations, ())
         self.assertEqual(evaluate(school, result).record_issues, ())
 
-    def test_fairness_first_can_accept_more_elective_shortfall(self):
+    def test_fairness_first_can_preserve_filled_slots_with_placeholders(self):
         school = neighborhood_school()
         a, b = school.tables["course_offerings"]
         c = {**b, "offering_id": 3, "course": "C"}
@@ -300,8 +460,8 @@ class SolveTests(unittest.TestCase):
                 {"wish_priority": rank, "weight": weight, "wish_probability": 1.0,
                  "wish_description": str(rank)}
                 for rank, weight in ((0, 100), (1, 12), (2, 10), (3, 4))
-            ),
-            "course_offerings": (a, b, c),
+            ) + ({"wish_priority": 99, "wish_description": "Any", "weight": 1, "wish_probability": 0.0},),
+            "course_offerings": ({**a, "subject": "Elective"}, b, c),
             "room_types": ({"room_type": "Class", "seats_max": 1},),
             "rooms": school.tables["rooms"] + ({"room": "R3", "room_type": "Class"},),
             "teachers": school.tables["teachers"] + ({"teacher": "T3", "sections_max": 1},),
@@ -331,7 +491,7 @@ class SolveTests(unittest.TestCase):
         self.assertIn(status, ("OPTIMAL", "FEASIBLE"))
         before, after = report_satisfaction(school, initial), report_satisfaction(school, improved)
         self.assertGreater(after.lowest_student_elective_percent, before.lowest_student_elective_percent)
-        self.assertEqual(after.evaluation.requirements.elective_shortfall, 2)
+        self.assertEqual(after.evaluation.requirements.elective_shortfall, 1)
         self.assertEqual(before.evaluation.requirements.elective_shortfall, 1)
 
     def test_joint_repair_preserves_linked_enrollments_for_frozen_students(self):
@@ -439,6 +599,52 @@ class SolveTests(unittest.TestCase):
         self.assertEqual([phase.status for phase in phases], ["OPTIMAL", "UNKNOWN", "UNKNOWN"])
         self.assertEqual(sum(len(section.student_ids) for section in result.sections), 1)
         self.assertEqual(evaluate(school, result).violations, ())
+
+    def test_core_incumbent_is_completed_when_later_phases_time_out(self):
+        from timetabling.solve import _solver
+
+        school = school_with_requirements()
+        a, b = school.tables["course_offerings"]
+        school = replace(school, tables={
+            **school.tables,
+            "course_offerings": ({**a, "sections_max": 2}, b, {**a, "offering_id": 3, "course": "D"}),
+            "student_wishes": (
+                {"student_id": "S1", "semester": "Fall", "course": "A", "wish_priority": 0},
+                {"student_id": "S2", "semester": "Fall", "course": "A", "wish_priority": 0},
+                {"student_id": "S2", "semester": "Fall", "course": "D", "wish_priority": 0},
+                {"student_id": "S1", "semester": "Fall", "course": "B", "wish_priority": 1},
+            ),
+        })
+        master = Solution((
+            Section("A1", 1, "Fall", "T1", "R1", "P2"),
+            Section("A2", 1, "Fall", "T1", "R1", "P1"),
+            Section("D", 3, "Fall", "T2", "R2", "P1"),
+            Section("B", 2, "Fall", "T2", "R2", "P3"),
+        ))
+
+        class CoreOnly:
+            def __init__(self):
+                self.solver = _solver(5, 0, 1)
+
+            def __getattr__(self, name):
+                return getattr(self.solver, name)
+
+            def Value(self, variable):
+                if variable.Name() in ("enrollment_5", "enrollment_6"):
+                    return 0
+                return self.solver.Value(variable)
+
+        class NoSolution:
+            def Solve(self, _model):
+                return cp_model.UNKNOWN
+
+            def StatusName(self, _status):
+                return "UNKNOWN"
+
+        with patch("timetabling.solve._solver", side_effect=[CoreOnly(), NoSolution(), NoSolution()]):
+            result, _, _ = _students(school, master, SolveConfig(student_seconds=5, workers=1))
+        self.assertEqual(result.sections[3].student_ids, ("S1",))
+        self.assertEqual(sum(len(section.student_ids) for section in result.sections[:3]), 3)
 
     def test_feedback_targets_missing_core_without_elective_shortfall(self):
         from timetabling.solve import _core_bottlenecks
@@ -657,7 +863,7 @@ class SolveTests(unittest.TestCase):
         self.assertEqual(sum("S1" in section.student_ids for section in baseline.sections), 1)
         self.assertNotIn("nonrepeatable_course", {issue.code for issue in evaluate(school, baseline).violations})
 
-    def test_unrequested_repeatable_course_does_not_fill_empty_period(self):
+    def test_unrequested_repeatable_course_fills_empty_period(self):
         school = repeatable_school()
         a, b = school.tables["course_offerings"]
         filler = {**b, "offering_id": 3, "course": "Library", "sections_min": 1,
@@ -670,8 +876,8 @@ class SolveTests(unittest.TestCase):
             Section("Library", 3, "Fall", "T2", "R2", "P4"),
         ), teacher_blocks=planning())
         assigned, _, _ = _students(school, master, SolveConfig(student_seconds=5, workers=1))
-        self.assertEqual(assigned.sections[3].student_ids, ())
-        self.assertIn(UnfilledPeriod("S1", "Fall", "P4"), assigned.unfilled_periods)
+        self.assertEqual(assigned.sections[3].student_ids, ("S1",))
+        self.assertNotIn(UnfilledPeriod("S1", "Fall", "P4"), assigned.unfilled_periods)
 
     def test_any_records_and_requirement_shortfalls_are_independently_reported(self):
         school = school_with_requirements()
@@ -749,7 +955,7 @@ class SolveTests(unittest.TestCase):
             "students": ({"student_id": "S1"},),
             "student_semester": tuple(r for r in school.tables["student_semester"] if r["student_id"] == "S1"),
             "student_wishes": tuple(r for r in school.tables["student_wishes"] if r["student_id"] == "S1"),
-            "wishes": tuple({**r, "wish_description": str(r["wish_priority"])} for r in school.tables["wishes"]),
+            "wishes": school.tables["wishes"],
             "teacher_course_preferences": tuple(
                 {"teacher": teacher, "course": course, "teacher_course_score": score, "preference_description": "Ideal"}
                 for teacher, course, score in (("T1", "A", 3), ("T2", "A", 1), ("T1", "B", 1), ("T2", "B", 3))
@@ -776,7 +982,7 @@ class SolveTests(unittest.TestCase):
         self.assertEqual([phase.name for phase in phases], [
             "placement", "core_requests", "core_shortfall",
             "minimum_student_elective", "students_at_previous_minimum", "mean_student_elective",
-            "elective_shortfall", "filled_student_periods", "balanced_satisfaction_basis_points",
+            "elective_shortfall", "filled_student_periods", "wish_points", "balanced_satisfaction_basis_points",
         ])
         self.assertTrue(all(phase.status == "OPTIMAL" for phase in phases))
         report = report_satisfaction(school, result)
@@ -910,7 +1116,7 @@ class SolveTests(unittest.TestCase):
             joint_phases=[], joint_courses=frozenset(),
         )
         self.assertEqual(protected_result.sections[0].student_ids, ("S1",))
-        self.assertEqual(protected_result.sections[1].student_ids, ())
+        self.assertEqual(protected_result.sections[1].student_ids, ("S2",))
 
     def test_feedback_spreads_elective_and_preserves_linked_core(self):
         school = school_with_requirements()
@@ -1072,6 +1278,7 @@ class SolveTests(unittest.TestCase):
             "wishes": (
                 {**school.tables["wishes"][0], "weight": 0},
                 {**school.tables["wishes"][1], "weight": 100},
+                school.tables["wishes"][2],
             ),
         }
         school = replace(school, tables=tables)

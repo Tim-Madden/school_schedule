@@ -5,7 +5,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-from timetabling.input import TimetableInput, course_repeatability, grade_allowed, linked_offering_pairs
+from timetabling.input import (
+    TimetableInput,
+    course_core_types,
+    course_repeatability,
+    grade_allowed,
+    linked_offering_pairs,
+    placeholder_wish,
+)
 from timetabling.input import require_integer as _int
 from timetabling.input import require_text as _str
 from timetabling.linked_students import linked_section_components
@@ -67,12 +74,14 @@ class _EvaluationContext:
             "teacher_room_preferences",
             "student_wishes",
             "wishes",
+            "subjects",
         )
         missing = [name for name in required if name not in tables]
         if missing:
             raise ValueError(f"Missing validated tables: {', '.join(missing)}")
         self.offerings = {_int(row, "offering_id"): row for row in tables["course_offerings"]}
         self.repeatable = course_repeatability(self.offerings)
+        self.core_types = course_core_types(tables)
         self.room_types = {_str(row, "room_type"): _int(row, "seats_max") for row in tables["room_types"]}
         self.rooms = {_str(row, "room"): _str(row, "room_type") for row in tables["rooms"]}
         self.students = {_str(row, "student_id") for row in tables["students"]}
@@ -95,6 +104,7 @@ class _EvaluationContext:
             (_str(row, "teacher"), _str(row, "course"), _str(row, "room")) for row in tables["teacher_room_preferences"]
         }
         self.wish_points = {_int(row, "wish_priority"): _int(row, "weight") for row in tables["wishes"]}
+        self.any_priority, _ = placeholder_wish(tables["wishes"])
         self.requests = {
             (_str(row, "student_id"), _str(row, "semester"), _str(row, "course")): _int(row, "wish_priority")
             for row in tables["student_wishes"]
@@ -192,10 +202,9 @@ def _requirement_summary(
         return None
     counts: Counter[tuple[str, str, bool]] = Counter()
     for key, count in scored_requests.items():
-        if key in context.requests:
-            counts[(key[0], key[1], context.requests[key] == 0)] += (
-                count if context.repeatable[key[2]] else min(count, 1)
-            )
+        counts[(key[0], key[1], context.requests.get(key) == 0)] += (
+            count if context.repeatable[key[2]] else min(count, 1)
+        )
     return RequirementSummary(
         sum(rank == 0 and not scored_requests[key] for key, rank in context.requests.items()),
         sum(max(0, core - counts[(*key, True)]) for key, (core, _) in context.requirements.items()),
@@ -388,7 +397,7 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
                             "student_grade_restricted", f"Student {student!r} is not eligible for this grade.", (sid,)
                         ))
                     request = (student, section.semester, _str(offering, "course"))
-                    if request not in requests:
+                    if request not in requests and context.core_types[(section.semester, request[2])]:
                         issues.append(
                             Violation("unrequested_course", f"Student {student!r} did not request this course.", (sid,))
                         )
@@ -401,7 +410,10 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
                     occupancy[("student", section.semester, period, student)].append(sid)
 
     if not aggregate:
-        return Evaluation(tuple(issues), sum(wish_points[requests[key]] * count for key, count in scored_requests.items()))
+        return Evaluation(
+            tuple(issues),
+            sum(wish_points[requests.get(key, context.any_priority)] * count for key, count in scored_requests.items()),
+        )
 
     if solution.teacher_blocks is not None:
         issues.extend(_planning_violations(context, solution.teacher_blocks))
@@ -462,6 +474,8 @@ def _evaluate(context: _EvaluationContext, solution: Solution, *, aggregate: boo
     if solution.teacher_blocks is not None:
         unchecked = (*unchecked[:-1], "Teacher non-required period preferences")
     return Evaluation(
-        tuple(issues), sum(wish_points[requests[key]] * count for key, count in scored_requests.items()), unchecked,
+        tuple(issues),
+        sum(wish_points[requests.get(key, context.any_priority)] * count for key, count in scored_requests.items()),
+        unchecked,
         _any_record_issues(context, solution), _requirement_summary(context, scored_requests),
     )

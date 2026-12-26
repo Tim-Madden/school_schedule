@@ -130,6 +130,7 @@ def valid_dfs() -> dict[str, pd.DataFrame]:
                 {"wish_priority": 0, "wish_description": "Required", "weight": 1000, "wish_probability": 1.00},
                 {"wish_priority": 1, "wish_description": "1st Elective", "weight": 40, "wish_probability": 0.75},
                 {"wish_priority": 2, "wish_description": "2nd Elective", "weight": 20, "wish_probability": 0.5},
+                {"wish_priority": 3, "wish_description": "Any", "weight": 1, "wish_probability": 0.0},
             ]
         ),
     }

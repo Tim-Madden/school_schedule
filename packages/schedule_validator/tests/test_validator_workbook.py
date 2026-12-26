@@ -40,6 +40,23 @@ def test_valid_workbook_passes(valid_dfs, workbook_builder):
     assert report_to_exception(report) is None
 
 
+def test_missing_any_placeholder_is_reported(valid_dfs, workbook_builder):
+    valid_dfs["wishes"] = valid_dfs["wishes"].loc[valid_dfs["wishes"]["wish_description"] != "Any"]
+    report = validate_workbook(workbook_builder(valid_dfs), warnings=False)
+    assert not report.ok
+    assert "Any" in report.to_text()
+    assert report.check("table:wishes").status == "failed"
+
+
+def test_any_placeholder_cannot_use_core_priority(valid_dfs):
+    wishes = valid_dfs["wishes"]
+    wishes.loc[wishes["wish_priority"] == 0, "wish_priority"] = 8
+    wishes.loc[wishes["wish_description"] == "Any", "wish_priority"] = 0
+    report = validate_frames(valid_dfs, warnings=False)
+    assert report.check("table:wishes").status == "failed"
+    assert "placeholder must not use core wish priority" in report.to_text()
+
+
 @pytest.mark.parametrize(
     ("minimum", "expected", "maximum", "valid"),
     [(0, 0, 0, True), (1, 1, 1, True), (0, 1, 0, False), (1, 1, 0, False), (2, 1, 3, False), (0, 3, 2, False)],
@@ -336,11 +353,11 @@ def test_student_semester_requires_every_student_and_semester(valid_dfs):
 
 
 def test_elective_count_must_not_exceed_available_ranks(valid_dfs):
-    valid_dfs["student_semester"].loc[0, "elective_count"] = 3
+    valid_dfs["student_semester"].loc[0, "elective_count"] = 4
     report = validate_frames(valid_dfs, warnings=False)
     [issue] = report.issues_for("consistency:elective_count")
     assert issue.column == "elective_count"
-    assert "exceeds the 2 available elective ranks" in issue.message
+    assert "exceeds the 3 available elective ranks" in issue.message
 
 
 def test_elective_rank_check_accepts_duplicate_dataframe_indexes():

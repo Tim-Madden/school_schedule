@@ -111,6 +111,9 @@ Checks run in this order:
 For every course offering, `sections_min <= sections_expected <= sections_max`. A maximum of zero permits
 zero sections only.
 
+The `Wishes` lookup must contain exactly one row whose `wish_description` is `Any` (ignoring case and surrounding
+whitespace), reserved for the weight of unrequested placeholder classes. Its priority cannot be zero.
+
 `Student_Semester` is required with columns `student_id`, `semester`, `core_count`, and `elective_count`.
 Counts must be nonnegative integers; students and semesters must exist in their lookup tables. Exact duplicate
 and differing duplicate rows are rejected: every student-semester must have exactly one row. Each nonzero wish

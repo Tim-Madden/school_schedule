@@ -18,6 +18,7 @@ def reporting_school():
         {**tables["wishes"][0], "wish_description": "Core"},
         {**tables["wishes"][1], "wish_description": "1st Choice"},
         {"wish_priority": 2, "wish_description": "2nd Choice", "weight": 2, "wish_probability": 1.0},
+        tables["wishes"][2],
     )
     tables["course_preference_scores"] = (
         {"preference_description": "Dislike", "score": -1},
@@ -39,6 +40,46 @@ def reporting_school():
 
 
 class SatisfactionTests(unittest.TestCase):
+    def test_placeholder_counts_in_old_style_denominator_but_earns_no_satisfaction(self):
+        school = reporting_school()
+        elective = school.tables["course_offerings"][1]
+        offerings = tuple(
+            {**elective, "offering_id": index, "course": course}
+            for index, course in enumerate(("B", "C", "D", "E"), start=1)
+        )
+        school = replace(school, tables={
+            **school.tables,
+            "students": ({"student_id": "S1"},),
+            "student_semester": tuple(
+                {"student_id": "S1", "semester": sem, "core_count": 0, "elective_count": 0}
+                for sem in ("Fall", "Spring")
+            ),
+            "course_offerings": offerings,
+            "student_wishes": (
+                {"student_id": "S1", "semester": "Fall", "course": "B", "wish_priority": 1},
+                {"student_id": "S1", "semester": "Fall", "course": "C", "wish_priority": 2},
+            ),
+            "wishes": (
+                {"wish_priority": 0, "wish_description": "Core", "weight": 100},
+                {"wish_priority": 1, "wish_description": "First", "weight": 12},
+                {"wish_priority": 2, "wish_description": "Second", "weight": 10},
+                {"wish_priority": 3, "wish_description": "Third", "weight": 5},
+                {"wish_priority": 99, "wish_description": "Any", "weight": 1},
+            ),
+        })
+        solution = Solution(
+            tuple(Section(course, index, "Fall", "T2", "R2", f"P{index}", ("S1",))
+                  for index, course in ((1, "B"), (3, "D"), (4, "E"))),
+            teacher_blocks=tuple(
+                TeacherBlock(teacher, semester, "P7", "Planning")
+                for teacher in ("T1", "T2") for semester in ("Fall", "Spring")
+            ),
+        )
+        report = report_satisfaction(school, solution)
+        self.assertEqual((report.elective.earned, report.elective.ideal), (12, 27))
+        self.assertEqual(report.annual_choices[0].choices, ("First", "Any", "Any"))
+        self.assertAlmostEqual(report.lowest_student_elective_percent, 100 * 12 / 27)
+
     def test_required_negative_incomplete_and_student_fairness(self):
         school = reporting_school()
         preferences = tuple(
@@ -76,14 +117,14 @@ class SatisfactionTests(unittest.TestCase):
         self.assertEqual((report.plan_admin.earned, report.plan_admin.ideal), (13, 18))
         self.assertEqual((report.overall.earned, report.overall.ideal), (11, 26))
         self.assertEqual((report.core.earned, report.core.ideal), (1, 2))
-        self.assertEqual((report.elective.earned, report.elective.ideal), (3, 9))
-        self.assertEqual(report.elective_standard_deviation, 25)
+        self.assertEqual((report.elective.earned, report.elective.ideal), (3, 3))
+        self.assertAlmostEqual(report.elective_standard_deviation, 47.1404520791)
         self.assertEqual(report.lowest_student_elective_percent, 0)
-        self.assertEqual(report.no_elective_requirement_students, 1)
+        self.assertEqual(report.no_elective_requirement_students, 2)
         self.assertEqual(sum(group.population_percent for group in report.annual_choices), 100)
         self.assertEqual(report.annual_choices[0].choices, ())
         self.assertEqual(report.annual_choices[0].average_satisfaction_percent, 0)
-        self.assertIn("Student Elective Fairness (population standard deviation): 25.0%", report.to_text())
+        self.assertIn("Student Elective Fairness (population standard deviation): 47.1%", report.to_text())
         self.assertIn("1st Choice", report.to_text())
         self.assertIn("Checked hard violations", report.to_text())
 
@@ -111,9 +152,9 @@ class SatisfactionTests(unittest.TestCase):
         tables["wishes"] = tuple(
             {"wish_priority": rank, "wish_description": f"Choice {rank}", "weight": 13 - rank}
             for rank in range(1, 8)
-        )
+        ) + ({"wish_priority": 99, "wish_description": "Any", "weight": 1},)
         tables["course_offerings"] = tuple(
-            {**tables["course_offerings"][0], "offering_id": rank, "course": f"C{rank}"}
+            {**tables["course_offerings"][1], "offering_id": rank, "course": f"C{rank}"}
             for rank in range(1, 8)
         )
         tables["student_wishes"] = tuple(
@@ -135,17 +176,20 @@ class SatisfactionTests(unittest.TestCase):
         self.assertEqual(report.annual_choices[-1].population_percent, 25)
         self.assertAlmostEqual(report.annual_choices[-1].average_satisfaction_percent, 100 * 6.5 / 12)
 
-    def test_zero_required_electives_are_not_used_for_fairness(self):
+    def test_students_without_electives_have_zero_fairness_scores(self):
         school = reporting_school()
         requirements = tuple({**row, "elective_count": 0} for row in school.tables["student_semester"])
-        school = replace(school, tables={**school.tables, "student_semester": requirements})
+        school = replace(school, tables={
+            **school.tables, "student_semester": requirements,
+            "student_wishes": tuple(row for row in school.tables["student_wishes"] if row["wish_priority"] == 0),
+        })
         report = report_satisfaction(school, construct(school).solution)
         self.assertIsNone(report.elective.percent)
-        self.assertIsNone(report.elective_standard_deviation)
-        self.assertIn("Student Elective Fairness (population standard deviation): N/A", report.to_text())
-        self.assertIsNone(report.lowest_student_elective_percent)
+        self.assertEqual(report.elective_standard_deviation, 0)
+        self.assertIn("Student Elective Fairness (population standard deviation): 0.0%", report.to_text())
+        self.assertEqual(report.lowest_student_elective_percent, 0)
         self.assertEqual(report.no_elective_requirement_students, 3)
-        self.assertTrue(all(group.average_satisfaction_percent is None for group in report.annual_choices))
+        self.assertTrue(all(group.average_satisfaction_percent == 0 for group in report.annual_choices))
 
     def test_histogram_combines_and_sorts_choices_across_semesters(self):
         school = reporting_school()

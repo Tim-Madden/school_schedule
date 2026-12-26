@@ -58,6 +58,45 @@ def course_repeatability(offerings: Mapping[int, Row]) -> dict[str, bool]:
     return result
 
 
+def course_core_types(tables: Mapping[str, Table]) -> dict[tuple[str, str], bool]:
+    subjects: dict[str, bool] = {}
+    for row in tables["subjects"]:
+        value = row["is_core"]
+        if not isinstance(value, bool):
+            raise TypeError("Expected boolean in 'subjects.is_core'")
+        subjects[require_text(row, "subject")] = value
+    return {
+        (require_text(row, "semester"), require_text(row, "course")): subjects[require_text(row, "subject")]
+        for row in tables["course_offerings"]
+    }
+
+
+def placeholder_wish(wishes: Table) -> tuple[int, int]:
+    matches = [row for row in wishes if require_text(row, "wish_description").strip().casefold() == "any"]
+    if len(matches) != 1:
+        raise ValueError("Wishes must contain exactly one 'Any' placeholder row")
+    rank, weight = require_integer(matches[0], "wish_priority"), require_integer(matches[0], "weight")
+    if rank == 0:
+        raise ValueError("The 'Any' placeholder cannot use core wish priority 0")
+    return rank, weight
+
+
+def elective_targets(
+    requests: Mapping[tuple[str, str, str], int],
+    core_types: Mapping[tuple[str, str], bool],
+    target_classes: int = 7,
+) -> dict[tuple[str, str], int]:
+    core: dict[tuple[str, str], int] = defaultdict(int)
+    elective: dict[tuple[str, str], int] = defaultdict(int)
+    for (student, semester, course), rank in requests.items():
+        key = (student, semester)
+        if core_types[(semester, course)]:
+            core[key] += 1
+        elif rank != 0:
+            elective[key] += 1
+    return {key: min(count, max(0, target_classes - core[key])) for key, count in elective.items()}
+
+
 def linked_offering_pairs(offerings: Mapping[int, Row]) -> tuple[tuple[int, int], ...]:
     by_course: dict[str, list[int]] = defaultdict(list)
     for offering_id, offering in offerings.items():

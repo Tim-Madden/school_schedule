@@ -18,6 +18,26 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(Counter(incremental.record_issues), Counter(full.record_issues))
         self.assertEqual(incremental.requirements, full.requirements)
 
+    def test_placeholder_assignment_updates_incremental_evaluation_and_undo(self):
+        data = small_school()
+        data = replace(data, tables={
+            **data.tables,
+            "student_semester": tuple(
+                {"student_id": student, "semester": semester, "core_count": 0,
+                 "elective_count": int(student == "S2" and semester == "Fall")}
+                for student in ("S1", "S2") for semester in ("Fall", "Spring")
+            ),
+        })
+        initial = Solution((Section("B", 2, "Fall", "T2", "R2", "P2"),))
+        state = TimetableState(data, initial)
+        token = state.assign_student("S2", "B")
+        self.assertEqual(state.evaluation.earned_points, 1)
+        self.assertEqual(state.evaluation.requirements.elective_shortfall, 0)
+        self.assert_matches_full(state, data)
+        state.undo(token)
+        self.assertEqual(state.solution, initial)
+        self.assert_matches_full(state, data)
+
     def test_repeatable_assignment_scores_each_section_and_undoes(self):
         data = school()
         offerings = tuple({**row, "is_repeatable": True} for row in data.tables["course_offerings"])

@@ -36,6 +36,13 @@ semester, including when its continuation is not explicitly requested. If both s
 ranks, the higher-ranked choice applies to both. A zero or negative `Any` weight disables automatic placeholder assignments.
 Remaining empty periods are recorded separately as `Any` for counselor review.
 
+For a lower-memory but restricted student search, add `--staged-placeholders` or set
+`SolveConfig(staged_placeholders=True)`. It first schedules requested courses, then freezes those assignments
+and considers eligible `Any` placements only in remaining slots. This can miss better assignments that require
+moving an earlier enrollment, so `STAGED_FEASIBLE` and the staged phase bounds do not prove full-model optimality.
+The option applies to fixed-master student and feedback assignments, not the joint phase; use `--joint-seconds 0`
+if the joint model also exceeds available memory. Full placeholder search remains the default.
+
 When core requests or student requirements remain unmet, the optional feedback phase uses aggregate course-period
 conflicts to try a revised master schedule and student assignment. It targets missing core requests first when
 their eligible sections have conflicts, then elective shortfalls when no such core conflicts are found. Linked

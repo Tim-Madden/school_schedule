@@ -43,6 +43,7 @@ class SolveConfig:
     joint_students: int = 20
     joint_fairness: bool = True
     joint_resource_courses: int = 0
+    staged_placeholders: bool = False
 
     def __post_init__(self) -> None:
         for value in (self.master_seconds, self.student_seconds, self.feedback_seconds):
@@ -66,6 +67,8 @@ class SolveConfig:
                 raise ValueError(f"{name} must be a positive integer")
         if not isinstance(self.joint_fairness, bool):
             raise TypeError("joint_fairness must be a boolean")
+        if not isinstance(self.staged_placeholders, bool):
+            raise TypeError("staged_placeholders must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -528,6 +531,58 @@ def _students(
     phase_reports: list[OptimizationPhase] | None = None,
     phase_prefix: str = "student",
 ) -> tuple[Solution, str, bool]:
+    _, any_weight = placeholder_wish(school.tables["wishes"])
+    if not config.staged_placeholders or any_weight <= 0:
+        return _students_once(
+            school, master, config, preserve_core=preserve_core,
+            phase_reports=phase_reports, phase_prefix=phase_prefix,
+        )
+    started = monotonic()
+    requested, status, used_greedy = _students_once(
+        school, master, replace(config, student_seconds=config.student_seconds * 0.65),
+        preserve_core=preserve_core, phase_reports=phase_reports,
+        phase_prefix=f"{phase_prefix}_requested", include_placeholders=False,
+    )
+    if status not in ("OPTIMAL", "FEASIBLE") and not used_greedy:
+        return requested, status, used_greedy
+    offerings = {require_integer(row, "offering_id"): row for row in school.tables["course_offerings"]}
+    fulfilled = {
+        (student, section.semester, require_text(offerings[section.offering_id], "course"))
+        for section in requested.sections
+        if section.offering_id in offerings and section.teacher is not None
+        and section.room is not None and section.period is not None
+        for student in section.student_ids
+    }
+    if not preserve_core.issubset(fulfilled):
+        return requested, status, used_greedy
+    remaining = config.student_seconds - (monotonic() - started)
+    if not requested.unfilled_periods or remaining <= 0.1:
+        if phase_reports is not None:
+            phase_reports.append(OptimizationPhase(
+                f"{phase_prefix}_placeholders", "SKIPPED" if not requested.unfilled_periods else "TIME_LIMIT",
+            ))
+        return requested, "STAGED_FEASIBLE", used_greedy
+    completed, completion_status, completion_greedy = _students_once(
+        school, master, replace(config, student_seconds=remaining),
+        preserve_core=preserve_core, phase_reports=phase_reports,
+        phase_prefix=f"{phase_prefix}_placeholders", frozen=requested,
+    )
+    if completion_status not in ("OPTIMAL", "FEASIBLE") and not completion_greedy:
+        return requested, "STAGED_FEASIBLE", used_greedy
+    return completed, "STAGED_FEASIBLE", used_greedy or completion_greedy
+
+
+def _students_once(
+    school: TimetableInput,
+    master: Solution,
+    config: SolveConfig,
+    *,
+    preserve_core: frozenset[tuple[str, str, str]] = frozenset(),
+    phase_reports: list[OptimizationPhase] | None = None,
+    phase_prefix: str = "student",
+    include_placeholders: bool = True,
+    frozen: Solution | None = None,
+) -> tuple[Solution, str, bool]:
     from ortools.sat.python import cp_model
 
     tables = school.tables
@@ -558,7 +613,7 @@ def _students(
     core_types = course_core_types(tables)
     any_rank, any_weight = placeholder_wish(tables["wishes"])
     candidate_ranks = linked_elective_requests(offerings, core_types, requests)
-    if any_weight > 0:
+    if include_placeholders and any_weight > 0:
         for student in students:
             for (semester, course), is_core in core_types.items():
                 if not is_core:
@@ -572,13 +627,42 @@ def _students(
             and section.period in periods and section.teacher in teachers and section.room in rooms
         ):
             sections_by_course[(section.semester, require_text(offering, "course"))].append(index)
+    fixed_entries: set[tuple[tuple[str, str, str], int]] = set()
+    fixed_slots: set[tuple[str, str, str]] = set()
+    fixed_counts: Counter[int] = Counter()
+    if frozen is not None:
+        if len(frozen.sections) != len(master.sections):
+            raise ValueError("Frozen student assignments must match the master sections")
+        for index, (section, assigned) in enumerate(zip(master.sections, frozen.sections, strict=True)):
+            if replace(assigned, student_ids=section.student_ids) != section:
+                raise ValueError("Frozen student assignments must not change the master schedule")
+            offering = offerings.get(section.offering_id)
+            if offering is None or section.period is None:
+                if assigned.student_ids:
+                    raise ValueError("Frozen student assignments require placed sections")
+                continue
+            course = require_text(offering, "course")
+            for student in assigned.student_ids:
+                fixed_entries.add(((student, section.semester, course), index))
+                fixed_slots.add((student, section.semester, section.period))
+                fixed_counts[index] += 1
+    missing_fixed = set(fixed_entries)
+
+    def conflicts_with_fixed(request: tuple[str, str, str], index: int) -> bool:
+        section = master.sections[index]
+        if section.period is None or section.room is None:
+            raise ValueError("Frozen student assignments require placed sections")
+        return (request, index) not in fixed_entries and (
+            (request[0], section.semester, section.period) in fixed_slots
+            or fixed_counts[index] >= capacity[rooms[section.room]]
+        )
+
     model = cp_model.CpModel()
     by_slot: dict[tuple[str, str, str], list[cp_model.IntVar]] = defaultdict(list)
     by_section: dict[int, list[cp_model.IntVar]] = defaultdict(list)
     by_requirement: dict[tuple[str, str, bool], list[cp_model.IntVar]] = defaultdict(list)
     by_request: dict[tuple[str, str, str], list[cp_model.IntVar]] = defaultdict(list)
     by_student_course: dict[tuple[str, str], list[cp_model.IntVar]] = defaultdict(list)
-    variables: list[tuple[cp_model.IntVar, tuple[str, str, str], int]] = []
     groups: list[tuple[cp_model.IntVar, tuple[tuple[tuple[str, str, str], int], ...]]] = []
     groups_by_request: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     seen_groups: set[tuple[str, tuple[int, ...]]] = set()
@@ -588,12 +672,16 @@ def _students(
     for key in candidate_ranks:
         student, semester, course = key
         for index in sections_by_course[(semester, course)]:
+            section = master.sections[index]
+            assert section.period is not None and section.room is not None
+            if frozen is not None and conflicts_with_fixed(key, index):
+                continue
             component = components.get(master.sections[index].section_id)
             if component == ():
                 continue
             indices = (index,) if component is None else tuple(section_indices[sid] for sid in component)
             group_key = (student, indices)
-            if group_key in seen_groups or any(item not in placed for item in indices):
+            if (component is not None and group_key in seen_groups) or any(item not in placed for item in indices):
                 continue
             entries = tuple(
                 (
@@ -611,8 +699,20 @@ def _students(
             if any(not grade_allowed(student_rows[student], offerings[master.sections[item].offering_id])
                    for _, item in entries):
                 continue
-            seen_groups.add(group_key)
+            is_fixed = False
+            if frozen is not None:
+                if any(conflicts_with_fixed(request, item) for request, item in entries):
+                    continue
+                fixed = [entry in fixed_entries for entry in entries]
+                if any(fixed) and not all(fixed):
+                    raise ValueError("Frozen linked assignments must include every linked section")
+                is_fixed = all(fixed)
+            if component is not None:
+                seen_groups.add(group_key)
             variable = model.NewBoolVar(f"enrollment_{len(groups)}")
+            if is_fixed:
+                model.Add(variable == 1)
+                missing_fixed.difference_update(entries)
             group_number = len(groups)
             groups.append((variable, entries))
             for group_course in {request[2] for request, _ in entries if not repeatable[request[2]]}:
@@ -620,13 +720,15 @@ def _students(
             for request, item in entries:
                 section = master.sections[item]
                 assert section.period is not None
-                variables.append((variable, request, item))
-                by_request[request].append(variable)
+                if requests.get(request) == 0:
+                    by_request[request].append(variable)
                 groups_by_request[request].append(group_number)
                 by_slot[(student, section.semester, section.period)].append(variable)
                 by_section[item].append(variable)
                 rank = candidate_ranks[request]
                 by_requirement[(student, section.semester, rank == 0)].append(variable)
+    if missing_fixed:
+        raise ValueError("Frozen student assignments are not eligible in the student model")
     for choices in by_student_course.values():
         model.AddAtMostOne(choices)
     core_vars = []
@@ -651,7 +753,8 @@ def _students(
             deficit = model.NewIntVar(0, count, f"deficit_{len(deficits)}")
             model.Add(deficit >= count - sum(by_requirement.get((*key, core), ())))
             deficits.append((deficit, key, core, count))
-    if sum(abs(weights[candidate_ranks[key]]) for _, key, _ in variables) >= 2**62:
+    del by_slot, by_section, by_requirement, by_request, by_student_course, seen_groups
+    if sum(abs(weights[candidate_ranks[key]]) for _, entries in groups for key, _ in entries) >= 2**62:
         raise ValueError("Student preference weights exceed the supported optimization range")
     ordered_requests = sorted(
         candidate_ranks,
@@ -699,7 +802,7 @@ def _students(
                     pass
         return filled
 
-    greedy = complete(set())
+    greedy = complete(fixed_entries)
     def quality(assignments: set[tuple[tuple[str, str, str], int]]) -> tuple[int, int, int]:
         counts = Counter((key[0], key[1], candidate_ranks[key] == 0) for key, _ in assignments)
         shortfall = sum(max(0, count - counts[(*key, core)]) for _, key, core, count in deficits)
@@ -722,7 +825,9 @@ def _students(
 
     core_objective = sum(variable for variable, _ in core_vars)
     deficit_objective = sum(item[0] for item in deficits)
-    wish_objective = sum(weights[candidate_ranks[key]] * variable for variable, key, _ in variables)
+    wish_objective = sum(
+        weights[candidate_ranks[key]] * variable for variable, entries in groups for key, _ in entries
+    )
     objectives = (
         ("core_requests", True, core_objective),
         ("requirement_shortfall", False, deficit_objective),
@@ -775,7 +880,7 @@ def _students(
                 raise RuntimeError("Student assignment model is unexpectedly infeasible")
             if found:
                 found_solver_solution = True
-                selected = {(key, item) for variable, key, item in variables if solver.Value(variable)}
+                selected = {entry for variable, entries in groups if solver.Value(variable) for entry in entries}
                 completed = complete(selected)
                 if quality(completed) > quality(selected):
                     selected = completed
@@ -800,13 +905,14 @@ def _students(
     enrollment: dict[int, list[str]] = defaultdict(list)
     fulfilled: set[tuple[str, str, str]] = set()
     occupied: set[tuple[str, str, str]] = set()
-    for variable, key, index in variables:
-        if (key, index) in incumbent:
-            enrollment[index].append(key[0])
-            fulfilled.add(key)
-            period = master.sections[index].period
-            assert period is not None
-            occupied.add((key[0], key[1], period))
+    for _, entries in groups:
+        for key, index in entries:
+            if (key, index) in incumbent:
+                enrollment[index].append(key[0])
+                fulfilled.add(key)
+                period = master.sections[index].period
+                assert period is not None
+                occupied.add((key[0], key[1], period))
     sections = tuple(replace(section, student_ids=tuple(enrollment[index])) for index, section in enumerate(master.sections))
     unmet = tuple(StudentRequest(*key) for key in requests if key not in fulfilled)
     unfilled = tuple(

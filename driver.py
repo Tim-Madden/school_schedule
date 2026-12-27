@@ -38,6 +38,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--seed", type=int, default=0, help="Solver random seed.")
     parser.add_argument("--workers", type=int, default=8, help="Number of CP-SAT workers.")
+    parser.add_argument(
+        "--staged-placeholders", action="store_true",
+        help="Use a restricted, lower-memory placeholder search after requested courses.",
+    )
     parser.add_argument("--output", type=Path, help="Write the complete solution to a new JSON file.")
     args = parser.parse_args()
     config.setup_logging(config.PROGRESS)  # logging.DEBUG
@@ -64,6 +68,7 @@ if __name__ == "__main__":
                 args.feedback_rounds, args.feedback_seconds, args.joint_seconds, args.joint_courses,
                 args.joint_rounds, args.joint_students, not args.joint_balanced_only,
                 args.joint_resource_courses,
+                staged_placeholders=args.staged_placeholders,
             )
             spread_coverage = validate_spread_coverage(config.ELECTIVE_SPREAD_COVERAGE_PERCENT)
         except (TypeError, ValueError) as exc:

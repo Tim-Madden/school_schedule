@@ -195,6 +195,125 @@ class SolveTests(unittest.TestCase):
         self.assertEqual([section.student_ids for section in assigned.sections], [("S1",), ("S1",)])
         self.assertEqual(evaluate(school, assigned).earned_points, 6)
 
+    def test_staged_placeholders_preserve_requests_and_linked_slots(self):
+        school = reporting_school()
+        elective = school.tables["course_offerings"][1]
+        fall = {**elective, "offering_id": 3, "course": "C", "link_across_semesters": "C"}
+        spring = {**fall, "offering_id": 4, "semester": "Spring"}
+        school = replace(school, tables={
+            **school.tables,
+            "students": ({"student_id": "S1"},),
+            "student_semester": tuple(
+                {"student_id": "S1", "semester": semester, "core_count": 0, "elective_count": 1}
+                for semester in ("Fall", "Spring")
+            ),
+            "student_wishes": (
+                {"student_id": "S1", "semester": "Fall", "course": "B", "wish_priority": 1},
+            ),
+            "course_offerings": (elective, fall, spring),
+            "teacher_course_preferences": school.tables["teacher_course_preferences"] + (
+                {"teacher": "T1", "course": "C", "teacher_course_score": 0, "preference_description": "Neutral"},
+            ),
+            "teacher_room_preferences": school.tables["teacher_room_preferences"] + (
+                {"teacher": "T1", "course": "C", "room": "R1", "room_score": 0, "preference_description": "Neutral"},
+            ),
+        })
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                period = "P1" if blocked else "P2"
+                master = Solution((
+                    Section("B", 2, "Fall", "T2", "R2", "P1"),
+                    Section("C-fall", 3, "Fall", "T1", "R1", period),
+                    Section("C-spring", 4, "Spring", "T1", "R1", period),
+                ), teacher_blocks=planning())
+                phases = []
+                assigned, status, _ = _students(
+                    school, master, SolveConfig(student_seconds=10, workers=1, staged_placeholders=True),
+                    phase_reports=phases,
+                )
+                self.assertEqual(status, "STAGED_FEASIBLE")
+                self.assertEqual(assigned.sections[0].student_ids, ("S1",))
+                expected = () if blocked else ("S1",)
+                self.assertEqual(assigned.sections[1].student_ids, expected)
+                self.assertEqual(assigned.sections[2].student_ids, expected)
+                self.assertEqual(evaluate(school, assigned).violations, ())
+                self.assertTrue(any(phase.name.startswith("student_requested_") for phase in phases))
+                self.assertTrue(any(phase.name.startswith("student_placeholders_") for phase in phases))
+
+    def test_staged_placeholder_failure_retains_requested_solution(self):
+        school = school_with_requirements()
+        master = Solution((Section("B", 2, "Fall", "T2", "R2", "P2"),), teacher_blocks=planning())
+        requested = replace(
+            master, sections=(replace(master.sections[0], student_ids=("S1",)),),
+            unfilled_periods=(UnfilledPeriod("S1", "Fall", "P1"),),
+        )
+        with patch("timetabling.solve._students_once", side_effect=[
+            (requested, "OPTIMAL", False), (master, "UNKNOWN", False),
+        ]):
+            result, status, _ = _students(
+                school, master, SolveConfig(student_seconds=10, workers=1, staged_placeholders=True),
+            )
+        self.assertIs(result, requested)
+        self.assertEqual(status, "STAGED_FEASIBLE")
+
+    def test_staged_placeholder_respects_frozen_section_capacity(self):
+        school = reporting_school()
+        school = replace(school, tables={
+            **school.tables,
+            "students": ({"student_id": "S1"}, {"student_id": "S2"}),
+            "course_offerings": (school.tables["course_offerings"][1],),
+            "room_types": ({"room_type": "Class", "seats_max": 1},),
+            "student_wishes": (
+                {"student_id": "S1", "semester": "Fall", "course": "B", "wish_priority": 1},
+            ),
+            "student_semester": tuple(
+                {"student_id": student, "semester": semester, "core_count": 0, "elective_count": 1}
+                for student in ("S1", "S2") for semester in ("Fall", "Spring")
+            ),
+        })
+        master = Solution((Section("B", 2, "Fall", "T2", "R2", "P2"),), teacher_blocks=planning())
+        assigned, status, _ = _students(
+            school, master, SolveConfig(student_seconds=5, workers=1, staged_placeholders=True),
+        )
+        self.assertEqual(status, "STAGED_FEASIBLE")
+        self.assertEqual(assigned.sections[0].student_ids, ("S1",))
+        self.assertEqual(evaluate(school, assigned).violations, ())
+
+    def test_staging_bypassed_when_disabled_or_any_has_no_weight(self):
+        school = reporting_school()
+        master = Solution(())
+        zero_wishes = tuple(
+            {**row, "weight": 0} if row["wish_description"] == "Any" else row
+            for row in school.tables["wishes"]
+        )
+        cases = (
+            (school, SolveConfig()),
+            (replace(school, tables={**school.tables, "wishes": zero_wishes}),
+             SolveConfig(staged_placeholders=True)),
+        )
+        for case_school, config in cases:
+            with self.subTest(staged=config.staged_placeholders):
+                with patch("timetabling.solve._students_once", return_value=(master, "OPTIMAL", False)) as once:
+                    self.assertEqual(_students(case_school, master, config), (master, "OPTIMAL", False))
+                self.assertEqual(once.call_count, 1)
+                self.assertNotIn("include_placeholders", once.call_args.kwargs)
+
+    def test_staged_timeout_retains_requested_solution(self):
+        school = reporting_school()
+        master = Solution((), unfilled_periods=(UnfilledPeriod("S1", "Fall", "P1"),))
+        phases = []
+        with (
+            patch("timetabling.solve._students_once", return_value=(master, "OPTIMAL", False)) as once,
+            patch("timetabling.solve.monotonic", side_effect=(0, 10)),
+        ):
+            result, status, _ = _students(
+                school, master, SolveConfig(student_seconds=5, staged_placeholders=True), phase_reports=phases,
+            )
+        self.assertIs(result, master)
+        self.assertEqual(status, "STAGED_FEASIBLE")
+        self.assertEqual([(phase.name, phase.status) for phase in phases], [("student_placeholders", "TIME_LIMIT")])
+        self.assertEqual(once.call_count, 1)
+
     def test_joint_retains_existing_students_and_adds_placeholder(self):
         school = neighborhood_school()
         school = replace(school, tables={
@@ -845,6 +964,10 @@ class SolveTests(unittest.TestCase):
         config = SolveConfig(master_seconds=10, student_seconds=5, feedback_rounds=0, joint_seconds=0, workers=1)
         result, _, _ = _students(school, master, config)
         self.assertEqual([section.student_ids for section in result.sections], [("S1",), ("S1",), ("S1",)])
+        staged, staged_status, _ = _students(school, master, replace(config, staged_placeholders=True))
+        self.assertEqual(staged_status, "STAGED_FEASIBLE")
+        self.assertEqual([section.student_ids for section in staged.sections], [("S1",), ("S1",), ("S1",)])
+        self.assertEqual(evaluate(school, staged).violations, ())
         self.assertEqual(evaluate(school, result).earned_points, 18)
         report = report_satisfaction(school, result)
         self.assertEqual((report.core.earned, report.core.ideal), (1, 1))
@@ -1309,6 +1432,8 @@ class SolveTests(unittest.TestCase):
                        {"joint_rounds": 0}, {"joint_rounds": True}, {"joint_students": 0}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 SolveConfig(**kwargs)
+        with self.assertRaises(TypeError):
+            SolveConfig(staged_placeholders=1)
 
     def test_master_places_linked_sections_and_moves_planning(self):
         school = school_with_requirements()
